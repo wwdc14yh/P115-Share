@@ -93,6 +93,7 @@ class P115Account(Base):
     save_file_limit: Mapped[int] = mapped_column(Integer, default=500)   # 保存文件上限
     share_file_limit: Mapped[int] = mapped_column(Integer, default=10000) # 分享文件上限
     restriction_until: Mapped[float] = mapped_column(Float, default=0.0) # 风控结束时间戳（0 表示无风控）
+    storage_quota_until: Mapped[float] = mapped_column(Float, default=0.0, server_default="0") # 月度存储额度恢复时间
     last_used_at: Mapped[float] = mapped_column(Float, default=0.0)      # 最后使用时间戳
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

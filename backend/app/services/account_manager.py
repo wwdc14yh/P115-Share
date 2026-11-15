@@ -209,32 +209,49 @@ class AccountManager:
         if not self._load_balance_enabled:
             # 只用优先级最高（数字最小）的可用账号
             for svc in sorted(self._services.values(), key=lambda s: s.account.priority):
-                if not svc.is_restricted and svc.is_connected:
+                if not svc.is_restricted and not svc.is_storage_quota_limited and svc.is_connected:
                     logger.info(f"👤 使用账号 [{svc.account.id}] {svc.account.name}")
                     return svc
             # 如果没有互补可用的，优先选一个没报错过的账号
-            enabled = [s for s in self._services.values() if s.account.enabled]
+            enabled = [
+                s for s in self._services.values()
+                if s.account.enabled and not s.is_storage_quota_limited
+            ]
             if enabled:
                 # 排序：登录失败状态（升序，False优先）→ 优先级（数字越小越优先）
                 enabled.sort(key=lambda s: (s.is_login_failed, s.account.priority))
                 svc = enabled[0]
                 logger.info(f"👤 使用账号 [{svc.account.id}] {svc.account.name}（无可用账号，降级使用，失败状态: {svc.is_login_failed}）")
                 return svc
+            quota_limited = sorted(
+                self._services.values(), key=lambda s: s.account.priority
+            )
+            if quota_limited:
+                return quota_limited[0]
             return None
 
         # 负载均衡：选择最空闲的账号
         available = [
             svc for svc in self._services.values()
-            if svc.account.enabled and not svc.is_restricted and svc.is_connected
+            if svc.account.enabled and not svc.is_restricted
+            and not svc.is_storage_quota_limited and svc.is_connected
         ]
         if not available:
-            enabled = [s for s in self._services.values() if s.account.enabled]
+            enabled = [
+                s for s in self._services.values()
+                if s.account.enabled and not s.is_storage_quota_limited
+            ]
             if enabled:
                 # 降级排序：登录失败状态（False优先）→ 优先级（升序）
                 enabled.sort(key=lambda s: (s.is_login_failed, s.account.priority))
                 svc = enabled[0]
                 logger.info(f"👤 ⚖️ 负载均衡使用账号 [{svc.account.id}] {svc.account.name}（无可用账号，降级使用，失败状态: {svc.is_login_failed}）")
                 return svc
+            quota_limited = sorted(
+                self._services.values(), key=lambda s: s.account.priority
+            )
+            if quota_limited:
+                return quota_limited[0]
             return None
 
         # 排序：队列大小升序 → 优先级升序（数字越小越优先）→ 最后使用时间升序
@@ -242,6 +259,54 @@ class AccountManager:
         svc = available[0]
         logger.info(f"👤 ⚖️ 负载均衡使用账号 [{svc.account.id}] {svc.account.name}（队列: {svc.queue_size}）")
         return svc
+
+    def get_service_for_retry(self, excluded_account_ids: set[int]) -> Optional[object]:
+        """选择未尝试、未风控且未触发存储额度限制的账号。"""
+        available = [
+            svc for svc in self._services.values()
+            if svc.account.enabled
+            and svc.account.id not in excluded_account_ids
+            and not svc.is_restricted
+            and not svc.is_storage_quota_limited
+            and svc.is_connected
+        ]
+        if not available:
+            return None
+
+        if self._load_balance_enabled:
+            available.sort(
+                key=lambda s: (
+                    s.queue_size,
+                    s.account.priority,
+                    s.account.last_used_at or 0.0,
+                )
+            )
+        else:
+            available.sort(key=lambda s: s.account.priority)
+        return available[0]
+
+    async def mark_storage_quota_limited(self, account_id: int, reset_time: float):
+        """记录账号月度存储额度恢复时间，并持久化供后续调度跳过。"""
+        if reset_time <= time.time():
+            return
+
+        svc = self.get_service(account_id)
+        if svc:
+            svc.account.storage_quota_until = reset_time
+
+        async with async_session() as session:
+            result = await session.execute(
+                select(P115Account).where(P115Account.id == account_id)
+            )
+            account = result.scalar_one_or_none()
+            if account:
+                account.storage_quota_until = reset_time
+                await session.commit()
+
+        logger.warning(
+            f"⚠️ 账号 [{account_id}] 存储额度不足，已跳过至 "
+            f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(reset_time))}"
+        )
 
     def get_all_services(self) -> List[object]:
         """返回所有账号的 P115Service 列表（按优先级排序）"""

@@ -401,6 +401,14 @@ class P115Service:
         return time.time() < self._restriction_until
 
     @property
+    def is_storage_quota_limited(self) -> bool:
+        """检查当前账号是否仍处于月度存储额度限制中"""
+        return bool(
+            self.account
+            and time.time() < float(getattr(self.account, "storage_quota_until", 0) or 0)
+        )
+
+    @property
     def is_login_failed(self) -> bool:
         """最后一次验证是否明确失败（如密码错误、Cookie失效等）"""
         return self._last_verify_failed
@@ -477,6 +485,28 @@ class P115Service:
         """检测是否为 115 API HTTP 405 / Method Not Allowed 风控。"""
         msg = str(exc)
         return "405" in msg or "method not allowed" in msg.lower()
+
+    @staticmethod
+    def _get_error_errno(exception_errno, error_info: dict):
+        return error_info.get("errno") if error_info.get("errno") is not None else exception_errno
+
+    @staticmethod
+    def _storage_quota_error_payload(errno_val, error_info: dict, error_msg: str) -> Optional[dict]:
+        if errno_val != 4100013:
+            return None
+
+        space_tip = error_info.get("space_tip") or {}
+        reset_time = space_tip.get("reset_time")
+        try:
+            reset_time = float(reset_time) if reset_time else 0.0
+        except (TypeError, ValueError):
+            reset_time = 0.0
+        return {
+            "status": "error",
+            "error_type": "storage_quota",
+            "message": error_msg,
+            "reset_time": reset_time,
+        }
 
     @staticmethod
     def _margin_limited_payload(save_result: dict, message: str, limit_reason: str = "margin") -> dict:
@@ -1753,18 +1783,27 @@ class P115Service:
                 "original_folder_count": int(share_info.get("folder_count", 0))
             }
         except Exception as e:
+            logger.error(f"❌ 处理分享链接异常: {e}")
             # 彻底避免 loguru 格式化异常时可能触发的 KeyError
+            error_info = {}
             try:
                 errno_val = getattr(e, "errno", None)
                 if hasattr(e, 'args') and len(e.args) >= 2 and isinstance(e.args[1], dict):
+                    error_info = e.args[1]
                     error_msg = str(e.args[1].get('error', e))
-                    if not errno_val:
-                        errno_val = e.args[1].get('errno')
+                    errno_val = self._get_error_errno(errno_val, error_info)
                 else:
                     error_msg = str(e)
             except:
                 error_msg = "未知异常"
                 errno_val = None
+
+            quota_error = self._storage_quota_error_payload(errno_val, error_info, error_msg)
+            if quota_error:
+                logger.warning(
+                    f"⚠️ 账号本月存储额度不足，将尝试切换账号: {share_url}"
+                )
+                return quota_error
             
             if "正在生成文件快照" in error_msg:
                 logger.info(f"🔍 分享链接正在生成快照，进入轮询等待队列: {share_url}")

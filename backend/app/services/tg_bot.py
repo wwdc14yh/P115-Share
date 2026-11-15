@@ -67,6 +67,47 @@ class TGService:
         if settings.TG_BOT_TOKEN:
             self.init_bot(settings.TG_BOT_TOKEN)
 
+    async def _save_with_account_failover(self, svc, acct_mgr, save_operation):
+        """月度额度不足时跳过当前账号，并在其他可用账号上重试转存。"""
+        attempted_account_ids = set()
+        current_svc = svc
+        last_result = None
+
+        while current_svc:
+            account = current_svc.account
+            account_id = account.id if account else None
+            if account_id is not None and account_id in attempted_account_ids:
+                break
+            if account_id is not None:
+                attempted_account_ids.add(account_id)
+
+            if current_svc.is_storage_quota_limited:
+                last_result = {
+                    "status": "error",
+                    "error_type": "storage_quota",
+                    "message": "本账号本月存储额度不足",
+                    "reset_time": account.storage_quota_until,
+                }
+            else:
+                last_result = await save_operation(current_svc)
+
+            if not isinstance(last_result, dict) or last_result.get("error_type") != "storage_quota":
+                return last_result, current_svc
+
+            reset_time = last_result.get("reset_time") or 0
+            if acct_mgr and account_id is not None and reset_time:
+                await acct_mgr.mark_storage_quota_limited(account_id, float(reset_time))
+
+            if not acct_mgr:
+                break
+            current_svc = acct_mgr.get_service_for_retry(attempted_account_ids)
+            if current_svc and current_svc.account:
+                asyncio.create_task(acct_mgr.update_last_used(current_svc.account.id))
+
+        if isinstance(last_result, dict) and last_result.get("error_type") == "storage_quota":
+            last_result["message"] = "所有可用账号的本月存储额度不足，暂无法转存"
+        return last_result, current_svc or svc
+
     def init_bot(self, token: str):
         """Synchronous initialization for startup or immediate use. 
         Note: For clean restarts, use restart_polling instead."""
@@ -585,11 +626,15 @@ class TGService:
                         save_svc = custom_svc
 
                 if command_mode == "save":
-                    save_res = await save_svc.save_share_link(
-                        share_url,
-                        metadata=metadata,
-                        target_dir=settings.DIRECT_SAVE_DIR,
-                        skip_large_package=True
+                    save_res, save_svc = await self._save_with_account_failover(
+                        save_svc,
+                        acct_mgr,
+                        lambda candidate: candidate.save_share_link(
+                            share_url,
+                            metadata=metadata,
+                            target_dir=settings.DIRECT_SAVE_DIR,
+                            skip_large_package=True,
+                        ),
                     )
                     if save_res:
                         if save_res.get("status") == "success":
@@ -627,11 +672,15 @@ class TGService:
                     return {"error_type": "unknown", "message": "处理过程中发生未知错误"}, None
 
                 # Share mode
-                save_res = await svc.save_and_share(
-                    share_url,
-                    metadata=metadata,
-                    skip_large_package=True,
-                    db_id=None # 初次入库时不带ID
+                save_res, svc = await self._save_with_account_failover(
+                    svc,
+                    acct_mgr,
+                    lambda candidate: candidate.save_and_share(
+                        share_url,
+                        metadata=metadata,
+                        skip_large_package=True,
+                        db_id=None, # 初次入库时不带ID
+                    ),
                 )
 
                 if save_res:
@@ -1065,7 +1114,16 @@ class TGService:
                     asyncio.create_task(acct_mgr.update_last_used(save_svc.account.id))
 
                 if command_mode == "save":
-                    save_res = await save_svc.save_share_link(share_url, metadata=metadata, target_dir=settings.DIRECT_SAVE_DIR, db_id=pending_info.get("db_id"))
+                    save_res, save_svc = await self._save_with_account_failover(
+                        save_svc,
+                        acct_mgr,
+                        lambda candidate: candidate.save_share_link(
+                            share_url,
+                            metadata=metadata,
+                            target_dir=settings.DIRECT_SAVE_DIR,
+                            db_id=pending_info.get("db_id"),
+                        ),
+                    )
                     if save_res and save_res.get("status") == "success":
                         display_url = resolve_display_share_url(share_url, save_res)
                         logger.info(f"✅ 审核通过后直接保存成功: {display_url}")
@@ -1104,7 +1162,15 @@ class TGService:
                         return
 
                 # Share mode (original flow)
-                save_res = await svc.save_and_share(share_url, metadata=metadata, db_id=pending_info.get("db_id"))
+                save_res, svc = await self._save_with_account_failover(
+                    svc,
+                    acct_mgr,
+                    lambda candidate: candidate.save_and_share(
+                        share_url,
+                        metadata=metadata,
+                        db_id=pending_info.get("db_id"),
+                    ),
+                )
                 
                 if save_res and save_res.get("status") == "success":
                     display_url = resolve_display_share_url(share_url, save_res)
