@@ -26,6 +26,8 @@ def test_api_errno_takes_precedence_over_wrapping_os_errno():
 
 
 class StubService:
+    is_restricted = False
+
     def __init__(self, account_id):
         self.account = SimpleNamespace(id=account_id, storage_quota_until=0)
 

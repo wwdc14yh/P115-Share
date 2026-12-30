@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Union
 from app.core.config import settings
+from app.services.account_manager import account_manager
 from app.services.p115 import p115_service
 from app.services.tg_bot import tg_service
 from app.api.auth import get_current_user
@@ -244,8 +245,10 @@ async def get_config(user=Depends(get_current_user)):
         "tg_skip_large_package": settings.TG_SKIP_LARGE_PACKAGE,
         "tg_skip_long_term_shares": settings.TG_SKIP_LONG_TERM_SHARES,
         "p115_cookie": settings.P115_COOKIE,
-        "p115_logged_in": p115_service.is_connected,
-        "p115_restricted": p115_service.is_restricted,
+        "p115_logged_in": (any(s.is_connected for s in account_manager.get_all_services())
+                           if account_manager.has_accounts else p115_service.is_connected),
+        "p115_restricted": (account_manager.is_pool_restricted
+                            if account_manager.has_accounts else p115_service.is_restricted),
         "p115_save_dir": settings.P115_SAVE_DIR,
         "p115_cleanup_dir_cron": settings.P115_CLEANUP_DIR_CRON,
         "p115_cleanup_trash_cron": settings.P115_CLEANUP_TRASH_CRON,
@@ -447,13 +450,18 @@ async def get_telegram_chat_name(req: GetChatNameRequest, user=Depends(get_curre
     else:
         return {"status": "error", "message": "无法获取频道信息，请检查 ID 是否正确或机器人是否在频道中"}
 
+def _cleanup_service(account_id: Optional[int]):
+    if account_id is not None:
+        return account_manager.get_service(account_id)
+    return account_manager.get_primary_service() if account_manager.has_accounts else p115_service
+
+
 @router.post("/cleanup-save-dir")
 async def cleanup_save_dir(account_id: Optional[int] = None, user=Depends(get_current_user)):
     """手动清理指定账号的保存目录（未指定时用优先级最高的账号）"""
-    from app.services.account_manager import account_manager
-    svc = account_manager.get_service(account_id) if account_id else account_manager.get_primary_service()
+    svc = _cleanup_service(account_id)
     if not svc:
-        svc = p115_service  # 兼容旧版单账号
+        return {"status": "error", "message": "没有可用的 115 账号"}
     name = svc.account.name if svc.account else "默认账号"
     logger.info(f"🛠 用户手动触发清理保存目录 [{name}]")
     success = await svc.cleanup_save_directory()
@@ -462,10 +470,9 @@ async def cleanup_save_dir(account_id: Optional[int] = None, user=Depends(get_cu
 @router.post("/cleanup-recycle-bin")
 async def cleanup_recycle_bin(account_id: Optional[int] = None, user=Depends(get_current_user)):
     """手动清空指定账号的回收站（未指定时用优先级最高的账号）"""
-    from app.services.account_manager import account_manager
-    svc = account_manager.get_service(account_id) if account_id else account_manager.get_primary_service()
+    svc = _cleanup_service(account_id)
     if not svc:
-        svc = p115_service  # 兼容旧版单账号
+        return {"status": "error", "message": "没有可用的 115 账号"}
     name = svc.account.name if svc.account else "默认账号"
     logger.info(f"🛠 用户手动触发清空回收站 [{name}]")
     success = await svc.cleanup_recycle_bin()

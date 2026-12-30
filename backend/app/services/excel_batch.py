@@ -8,20 +8,9 @@ from loguru import logger
 from sqlalchemy import select, update, delete, func
 from app.core.database import async_session
 from app.models.schema import ExcelTask, ExcelTaskItem
-from app.services.p115 import p115_service
+from app.services.account_manager import get_scheduled_service
 from app.services.tg_bot import tg_service
 from app.core.config import settings
-
-def _get_svc():
-    """获取当前最优 P115Service，降级到全局单例"""
-    try:
-        from app.services.account_manager import account_manager
-        svc = account_manager.get_primary_service()
-        if svc:
-            return svc, account_manager
-    except Exception:
-        pass
-    return p115_service, None
 
 # 审核中条目重试配置
 AUDIT_MAX_RETRIES = 3         # 最大重试轮次
@@ -31,7 +20,6 @@ class ExcelBatchService:
     def __init__(self):
         self.worker_task = None
         self.active_task_id = None
-        self.active_task_strategy = None  # 当前活跃任务的策略: 'transfer' | 'push'
         self._lock = asyncio.Lock()
         self._audit_retry_rounds: dict[int, int] = {}  # task_id -> 已重试轮次
 
@@ -618,7 +606,6 @@ class ExcelBatchService:
                         break
                     
                     self.active_task_id = task.id
-                    self.active_task_strategy = task.strategy
                     interval_min = task.interval_min
                     interval_max = task.interval_max
                     
@@ -690,40 +677,8 @@ class ExcelBatchService:
                                     await self._finish_task_and_flush_sub_batch(task.id)
                                     continue
 
-                        # Process the item
-                        if task.strategy == "direct_save" and task.target_account_id:
-                            from app.services.account_manager import account_manager
-                            svc = account_manager.get_service(task.target_account_id)
-                            acct_mgr = account_manager
-                            if not svc:
-                                svc, acct_mgr = _get_svc()
-                        else:
-                            svc, acct_mgr = _get_svc()
-                        
-                        if task.strategy != "push" and svc.is_restricted:
-                            # 尝试切换到未被风控的账号
-                            new_svc, new_acct_mgr = _get_svc()
-                            if new_svc is not svc and not new_svc.is_restricted:
-                                logger.info(f"🔄 账号风控，批量任务切换账号: [{getattr(svc.account, 'id', '?')}] → [{getattr(new_svc.account, 'id', '?')}]")
-                                svc, acct_mgr = new_svc, new_acct_mgr
-                            else:
-                                logger.info(f"⏳ P115 服务当前处于受限状态，批量任务 {task.id} 自动暂停...")
-                                async with async_session() as session:
-                                    await session.execute(
-                                        update(ExcelTask).where(ExcelTask.id == task.id).values(status="paused")
-                                    )
-                                    if item_id:
-                                        await session.execute(
-                                            update(ExcelTaskItem).where(ExcelTaskItem.id == item_id).values(status="待处理")
-                                        )
-                                    await session.commit()
-
-                                if tg_service:
-                                    await tg_service.send_admin_msg(f"⏸️ 检测到所有账号受限，批量转存任务 '{task.name}' 已自动暂停。")
-
-                                self.active_task_id = None
-                                break # 停止当前任务的 worker
-
+                        preferred_id = task.target_account_id if task.strategy == "direct_save" else None
+                        svc, acct_mgr = (None, None) if task.strategy == "push" else get_scheduled_service(preferred_id)
                         task_config = {
                             "target_channels": task.target_channels,
                             "white_list_keywords": task.white_list_keywords,
@@ -737,27 +692,36 @@ class ExcelBatchService:
                             "sensitive_replace_tmdb": task.sensitive_replace_tmdb
                         }
 
-                        is_processed = await self._process_item(item_id, task_config, svc=svc, acct_mgr=acct_mgr)
-                        
-                        if getattr(is_processed, "__eq__", None) and is_processed == "RESTRICTED":
-                            # 尝试切换到未风控账号重试一次
-                            retry_svc, retry_acct_mgr = _get_svc()
-                            if retry_svc is not svc and not retry_svc.is_restricted:
-                                logger.info(f"🔄 处理中途风控，切换账号重试: [{getattr(svc.account, 'id', '?')}] → [{getattr(retry_svc.account, 'id', '?')}]")
-                                is_processed = await self._process_item(item_id, task_config, svc=retry_svc, acct_mgr=retry_acct_mgr)
+                        # 每行独立记录已尝试账号；只有全部不可用时才暂停整批。
+                        attempted = set()
+                        while svc is not None or task.strategy == "push":
+                            is_processed = await self._process_item(item_id, task_config, svc=svc, acct_mgr=acct_mgr)
+                            if is_processed != "RESTRICTED":
+                                break
+                            if not acct_mgr:
+                                svc = None
+                                break
+                            attempted.add(svc.account.id)
+                            svc = acct_mgr.get_service_for_retry(attempted)
+                            if svc:
+                                logger.info(f"🔄 批量任务 {task.id} 第 {item.row_index} 行受限，切换到账号 [{svc.account.id}]")
 
-                        if getattr(is_processed, "__eq__", None) and is_processed == "RESTRICTED":
-                            logger.info(f"⏳ 任务 {task.id} 当前项遇到受限且无可用账号，立即暂停后续处理...")
+                        if svc is None and task.strategy != "push":
+                            logger.info(f"⏳ 批量任务 {task.id} 暂无可用账号，保留当前行并暂停")
                             async with async_session() as session:
                                 await session.execute(
                                     update(ExcelTask).where(ExcelTask.id == task.id).values(status="paused")
                                 )
+                                await session.execute(
+                                    update(ExcelTaskItem).where(ExcelTaskItem.id == item_id).values(status="待处理")
+                                )
                                 await session.commit()
-                            self.active_task_id = None
+                            if tg_service:
+                                await tg_service.send_admin_msg(f"⏸️ 暂无可用账号，批量转存任务 '{task.name}' 已自动暂停。")
                             break
-                        
+
                         # 检测并累计分批直接保存的成功次数
-                        if item_id and is_processed != "RESTRICTED":
+                        if task.strategy == "direct_save" and task.share_interval > 0:
                             async with async_session() as session:
                                 item_res = await session.execute(select(ExcelTaskItem).where(ExcelTaskItem.id == item_id))
                                 item_db = item_res.scalar_one_or_none()
@@ -768,12 +732,18 @@ class ExcelBatchService:
                                         task_db.sub_batch_count += 1
                                         if task_db.sub_batch_start_row == 0:
                                             task_db.sub_batch_start_row = item_db.row_index
+                                        # 审核重试可能乱序返回，不能按行号范围推断子批次或保存账号。
+                                        item_db.item_metadata = {
+                                            **(item_db.item_metadata or {}),
+                                            "_sub_batch_start_row": task_db.sub_batch_start_row,
+                                            "_saved_account_id": svc.account.id if svc.account else None,
+                                        }
                                         await session.commit()
                                         
                                         if task_db.sub_batch_count >= task_db.share_interval:
                                             logger.info(f"📦 子批次达到上限数量 ({task_db.sub_batch_count}/{task_db.share_interval})，触发分享与重命名")
                                             try:
-                                                await self._trigger_sub_batch_share(task.id, svc)
+                                                await self._trigger_sub_batch_share(task.id)
                                             except Exception as trigger_err:
                                                 logger.error(f"❌ 触发子批次分享异常: {trigger_err}")
                         
@@ -814,8 +784,8 @@ class ExcelBatchService:
                     # 先执行容量检查（使用与当前任务相同的账号）
                     try:
                         start_check = datetime.now()
-                        cap_svc, _ = _get_svc()
-                        await cap_svc.check_capacity_and_cleanup(mode="batch")
+                        if svc is not None and task.strategy != "push":
+                            await svc.check_capacity_and_cleanup(mode="batch")
                         elapsed = (datetime.now() - start_check).total_seconds()
                         logger.debug(f"容量检查完成，耗时 {elapsed:.2f}s")
                     except Exception as ce:
@@ -872,14 +842,10 @@ class ExcelBatchService:
                 logger.error(f"Item {item_id} not found or task deleted")
                 return
 
-            # 若未从外部传入，则在此处重新选择账号
-            if svc is None:
-                if strategy == "direct_save" and target_account_id:
-                    from app.services.account_manager import account_manager
-                    svc = account_manager.get_service(target_account_id)
-                    acct_mgr = account_manager
+            if svc is None and strategy != "push":
+                svc, acct_mgr = get_scheduled_service(target_account_id if strategy == "direct_save" else None)
                 if svc is None:
-                    svc, acct_mgr = _get_svc()
+                    return "RESTRICTED"
 
             task_id = item.task_id
             
@@ -1130,32 +1096,54 @@ class ExcelBatchService:
             )
             await session.commit()
 
-    async def _trigger_sub_batch_share(self, task_id: int, svc):
-        """执行一个子批次的重命名、分享、推送、删除与清空回收站流程"""
-        from p115client import check_response
-        
-        # 1. 从数据库读取子批次配置和状态
+    async def _trigger_sub_batch_share(self, task_id: int):
+        """一个子批次可能跨账号保存；各自只分享和清理自己接收的目录。"""
+        from app.services.account_manager import account_manager
+        from app.services.p115 import p115_service
+
         async with async_session() as session:
-            result = await session.execute(select(ExcelTask).where(ExcelTask.id == task_id))
-            task = result.scalar_one()
-            
-            start_row = task.sub_batch_start_row
-            sub_batch_count = task.sub_batch_count
-            target_channels = task.target_channels
-            target_dir = task.target_dir or "115-Save"
-            
-            # 获取该批次中最后一条成功的数据行号
-            last_success_row = await session.scalar(
-                select(func.max(ExcelTaskItem.row_index)).where(
+            task = await session.get(ExcelTask, task_id)
+            rows = await session.execute(
+                select(ExcelTaskItem.row_index, ExcelTaskItem.item_metadata).where(
                     ExcelTaskItem.task_id == task_id,
                     ExcelTaskItem.status == "成功",
-                    ExcelTaskItem.row_index >= start_row
+                    ExcelTaskItem.item_metadata["_sub_batch_start_row"].as_integer() == task.sub_batch_start_row,
+                ).order_by(ExcelTaskItem.row_index)
+            )
+            by_account = {}
+            for index, metadata in rows:
+                owner_id = metadata["_saved_account_id"]
+                by_account.setdefault(owner_id, []).append(index)
+
+        # 兼容升级前已经开始的子批次，旧记录没有逐行的账号标记。
+        if not by_account and task.sub_batch_count:
+            by_account[task.target_account_id] = [
+                task.sub_batch_start_row, task.sub_batch_start_row + task.sub_batch_count - 1,
+            ]
+        for owner_id, indices in by_account.items():
+            svc = account_manager.get_service(owner_id)
+            if owner_id is None and not account_manager.has_accounts:
+                svc = p115_service
+            if not svc:
+                raise RuntimeError(f"分批分享的保存账号 [{owner_id}] 已不存在")
+            await self._share_sub_batch_directory(
+                svc, task.target_dir or "115-Save", task.target_channels, indices[0], indices[-1]
+            )
+
+        # 所有目录处理完后再重置子批次。
+        async with async_session() as session:
+            await session.execute(
+                update(ExcelTask).where(ExcelTask.id == task_id).values(
+                    sub_batch_start_row=0,
+                    sub_batch_count=0
                 )
             )
-            if not last_success_row:
-                last_success_row = start_row + sub_batch_count - 1
+            await session.commit()
+            logger.info("✅ [分批分享] 子批次处理完成，状态已重置")
 
-        # 2. 调用 115 网络接口执行操作（在数据库事务和 session 外部）
+    async def _share_sub_batch_directory(self, svc, target_dir, target_channels, start_row, last_success_row):
+        from p115client import check_response
+
         dir_path = target_dir
         dir_basename = dir_path.strip('/').split('/')[-1]
         
@@ -1237,17 +1225,6 @@ class ExcelBatchService:
             logger.error(f"❌ [分批分享] 重新创建目录失败: {create_err}")
             raise create_err
             
-        # 3. 更新数据库子批次状态
-        async with async_session() as session:
-            await session.execute(
-                update(ExcelTask).where(ExcelTask.id == task_id).values(
-                    sub_batch_start_row=0,
-                    sub_batch_count=0
-                )
-            )
-            await session.commit()
-            logger.info("✅ [分批分享] 子批次处理完成，状态已重置")
-
     async def _finish_task_and_flush_sub_batch(self, task_id: int):
         """任务完成时的统一收尾：检查并打包分享最后一批未满 share_interval 的子批次，并标记任务为 completed"""
         async with async_session() as session:
@@ -1258,21 +1235,11 @@ class ExcelBatchService:
             sub_batch_count = task_db.sub_batch_count
             share_interval = task_db.share_interval
             strategy = task_db.strategy
-            target_account_id = task_db.target_account_id
-            await session.commit()
 
         if strategy == "direct_save" and share_interval > 0 and sub_batch_count > 0:
-            if target_account_id:
-                from app.services.account_manager import account_manager
-                task_svc = account_manager.get_service(target_account_id)
-            else:
-                task_svc = None
-            if not task_svc:
-                task_svc, _ = _get_svc()
-
             logger.info(f"🏁 任务完成，正在处理最后一批 sub-batch (剩余 {sub_batch_count} 条)")
             try:
-                await self._trigger_sub_batch_share(task_id, task_svc)
+                await self._trigger_sub_batch_share(task_id)
             except Exception as final_err:
                 logger.error(f"❌ 运行至最后一条处理最后一批 sub-batch 失败: {final_err}")
 

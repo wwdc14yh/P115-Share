@@ -5,6 +5,7 @@ from fastapi import APIRouter, UploadFile, File, Form, Depends, HTTPException
 from sqlalchemy import select, desc
 from app.core.database import async_session
 from app.models.schema import ExcelTask, ExcelTaskItem
+from app.services.account_manager import account_manager
 from app.services.excel_batch import excel_batch_service
 from app.services.p115 import p115_service
 from app.api.auth import get_current_user
@@ -152,11 +153,14 @@ async def get_task_items(
 
 @router.post("/tasks/{task_id}/start")
 async def start_task(task_id: int, req: StartTaskRequest, current_user: dict = Depends(get_current_user)):
-    if p115_service.is_restricted and not req.force:
-        raise HTTPException(status_code=400, detail="115 账号当前处于受限状态，请等候恢复或点击强制继续触发探路检测。")
-    
-    if req.force:
-        await p115_service.clear_restriction()
+    if req.strategy != "push":
+        if account_manager.has_accounts:
+            if account_manager.is_pool_restricted:
+                raise HTTPException(status_code=400, detail="115 账号受限，暂无其他可用账号，请等候恢复。")
+        elif req.force:
+            await p115_service.clear_restriction()
+        elif p115_service.is_restricted:
+            raise HTTPException(status_code=400, detail="115 账号当前处于受限状态，请等候恢复或点击强制继续触发探路检测。")
 
     await excel_batch_service.start_task(
         task_id,

@@ -137,14 +137,11 @@ class AccountManager:
             )
             accounts = result.scalars().all()
 
-        now = time.time()
         for acc in accounts:
             svc = P115Service(account=acc)
             if acc.cookie:
                 svc.init_client(acc.cookie)
-            # 恢复未过期的风控状态
-            if acc.restriction_until and acc.restriction_until > now:
-                svc._restriction_until = acc.restriction_until
+            if svc.is_restricted:
                 logger.info(f"⚠️ 账号 [{acc.id}] {acc.name} 恢复风控状态，将于 {time.strftime('%H:%M:%S', time.localtime(acc.restriction_until))} 解除")
 
             if acc.enabled:
@@ -201,89 +198,52 @@ class AccountManager:
         """获取指定账号的 P115Service 实例（兼容原有接口）。"""
         return await self.get_service_by_id(account_id)
 
-    def get_primary_service(self) -> Optional[object]:
-        """获取用于默认操作的账号（负载均衡关闭时返回优先级最高的）"""
-        if not self._services:
-            return None
+    @property
+    def has_accounts(self) -> bool:
+        return bool(self._services or self._disabled_services)
 
-        if not self._load_balance_enabled:
-            # 只用优先级最高（数字最小）的可用账号
-            for svc in sorted(self._services.values(), key=lambda s: s.account.priority):
-                if not svc.is_restricted and not svc.is_storage_quota_limited and svc.is_connected:
-                    logger.info(f"👤 使用账号 [{svc.account.id}] {svc.account.name}")
-                    return svc
-            # 如果没有互补可用的，优先选一个没报错过的账号
-            enabled = [
-                s for s in self._services.values()
-                if s.account.enabled and not s.is_storage_quota_limited
-            ]
-            if enabled:
-                # 排序：登录失败状态（升序，False优先）→ 优先级（数字越小越优先）
-                enabled.sort(key=lambda s: (s.is_login_failed, s.account.priority))
-                svc = enabled[0]
-                logger.info(f"👤 使用账号 [{svc.account.id}] {svc.account.name}（无可用账号，降级使用，失败状态: {svc.is_login_failed}）")
-                return svc
-            quota_limited = sorted(
-                self._services.values(), key=lambda s: s.account.priority
-            )
-            if quota_limited:
-                return quota_limited[0]
-            return None
+    @property
+    def is_pool_restricted(self) -> bool:
+        """有账号受限且没有其他账号可接手时，才对外报告整体受限。"""
+        return any(s.is_restricted for s in self._services.values()) and not any(
+            self._can_schedule(s) for s in self._services.values()
+        )
 
-        # 负载均衡：选择最空闲的账号
-        available = [
-            svc for svc in self._services.values()
-            if svc.account.enabled and not svc.is_restricted
-            and not svc.is_storage_quota_limited and svc.is_connected
-        ]
-        if not available:
-            enabled = [
-                s for s in self._services.values()
-                if s.account.enabled and not s.is_storage_quota_limited
-            ]
-            if enabled:
-                # 降级排序：登录失败状态（False优先）→ 优先级（升序）
-                enabled.sort(key=lambda s: (s.is_login_failed, s.account.priority))
-                svc = enabled[0]
-                logger.info(f"👤 ⚖️ 负载均衡使用账号 [{svc.account.id}] {svc.account.name}（无可用账号，降级使用，失败状态: {svc.is_login_failed}）")
-                return svc
-            quota_limited = sorted(
-                self._services.values(), key=lambda s: s.account.priority
-            )
-            if quota_limited:
-                return quota_limited[0]
-            return None
+    @staticmethod
+    def _can_schedule(svc) -> bool:
+        # 初始化时连接验证是异步的，转存前还会预检。已明确失败的账号不能充当备用。
+        return (
+            svc.account.enabled
+            and not svc.is_restricted
+            and not svc.is_storage_quota_limited
+            and (svc.is_connected or (not svc.is_login_failed and svc.client is not None))
+        )
 
-        # 排序：队列大小升序 → 优先级升序（数字越小越优先）→ 最后使用时间升序
-        available.sort(key=lambda s: (s.queue_size, s.account.priority, s.account.last_used_at or 0.0))
-        svc = available[0]
-        logger.info(f"👤 ⚖️ 负载均衡使用账号 [{svc.account.id}] {svc.account.name}（队列: {svc.queue_size}）")
+    def get_primary_service(self, preferred_account_id: Optional[int] = None) -> Optional[object]:
+        """指定保存账号可用时优先使用，否则按当前调度策略选取。"""
+        preferred = self._services.get(preferred_account_id)
+        if preferred and preferred.is_connected and self._can_schedule(preferred):
+            return preferred
+
+        svc = self.get_service_for_retry(set())
+        if svc:
+            logger.info(f"👤 使用账号 [{svc.account.id}] {svc.account.name}（队列: {svc.queue_size}）")
         return svc
 
     def get_service_for_retry(self, excluded_account_ids: set[int]) -> Optional[object]:
-        """选择未尝试、未风控且未触发存储额度限制的账号。"""
+        """首选和重试共用筛选规则；只在没有在线账号时考虑正在验证的账号。"""
         available = [
             svc for svc in self._services.values()
-            if svc.account.enabled
-            and svc.account.id not in excluded_account_ids
-            and not svc.is_restricted
-            and not svc.is_storage_quota_limited
-            and svc.is_connected
+            if svc.account.id not in excluded_account_ids and self._can_schedule(svc)
         ]
         if not available:
             return None
 
         if self._load_balance_enabled:
-            available.sort(
-                key=lambda s: (
-                    s.queue_size,
-                    s.account.priority,
-                    s.account.last_used_at or 0.0,
-                )
-            )
-        else:
-            available.sort(key=lambda s: s.account.priority)
-        return available[0]
+            return min(available, key=lambda s: (
+                not s.is_connected, s.queue_size, s.account.priority, s.account.last_used_at or 0.0,
+            ))
+        return min(available, key=lambda s: (not s.is_connected, s.account.priority))
 
     async def mark_storage_quota_limited(self, account_id: int, reset_time: float):
         """记录账号月度存储额度恢复时间，并持久化供后续调度跳过。"""
@@ -534,3 +494,12 @@ class AccountManager:
 
 # 全局单例
 account_manager = AccountManager()
+
+
+def get_scheduled_service(preferred_account_id: Optional[int] = None):
+    """仅未配置多账号时才使用旧版单例，避免在账号池耗尽时绕回主账号。"""
+    if account_manager.has_accounts:
+        return account_manager.get_primary_service(preferred_account_id), account_manager
+
+    from app.services.p115 import p115_service
+    return (None if p115_service.is_restricted else p115_service), None

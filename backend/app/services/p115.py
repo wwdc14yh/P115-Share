@@ -322,7 +322,9 @@ class P115Service:
         self._worker_task = None
         self._worker_lock = asyncio.Lock()
         self._current_task_info = None # 存储当前正在处理的任务信息
-        self._restriction_until: float = 0 # 限制结束的时间戳
+        # 启动加载和按 ID 懒加载都要恢复该账号尚未到期的限制。
+        until = getattr(account, "restriction_until", 0) or 0
+        self._restriction_until: float = until if until > time.time() else 0.0
 
         # 动态频率限制和任务优先级让步
         self._last_save_times = deque(maxlen=1000)  # 限制最大长度，防止无限增长
@@ -414,32 +416,21 @@ class P115Service:
         return self._last_verify_failed
 
     async def set_restriction(self, hours: float = 1.0):
-        """设置全局限制状态并持久化到 DB"""
+        """只标记当前账号。是否暂停任务由调度方在尝试其他账号后决定。"""
         self._restriction_until = time.time() + (hours * 3600)
-        msg = f"🚫 115 服务已进入全局限制模式，预计持续 {hours} 小时 (直到 {time.strftime('%H:%M:%S', time.localtime(self._restriction_until))})。\n系统将自动暂停正在运行的批量任务，并转为后台轮询处理受限链接。"
-        logger.warning(msg)
+        account_id = self.account.id if self.account else "默认"
+        logger.warning(f"🚫 115 账号 [{account_id}] 受限至 {time.strftime('%H:%M:%S', time.localtime(self._restriction_until))}")
 
         # 持久化风控截止时间到 DB
         if self.account:
             asyncio.create_task(self._persist_restriction(self._restriction_until))
 
-        # Pause Batch Tasks（直接推送模式不受全局限制影响，仅暂停转存分享模式）
-        try:
-            from app.services.excel_batch import excel_batch_service
-            if excel_batch_service and excel_batch_service.active_task_id:
-                if excel_batch_service.active_task_strategy == "push":
-                    logger.info("当前批量任务为直接推送模式，不受全局限制影响，跳过暂停。")
-                else:
-                    task_id = excel_batch_service.active_task_id
-                    asyncio.create_task(excel_batch_service.pause_task(task_id))
-        except Exception as e:
-            logger.error(f"暂停批量任务失败: {e}")
-
     async def clear_restriction(self):
-        """清除全局限制状态并持久化到 DB"""
+        """清除当前账号的限制状态并持久化到 DB。"""
         if self._restriction_until > 0:
             self._restriction_until = 0
-            msg = "🔓 115 全局限制模式已解除，队列中的任务将按顺序恢复处理。"
+            account_id = self.account.id if self.account else "默认"
+            msg = f"🔓 115 账号 [{account_id}] 限制已解除。"
             logger.info(msg)
             if self.account:
                 asyncio.create_task(self._persist_restriction(0.0))
@@ -1208,6 +1199,8 @@ class P115Service:
                         "share_link": share_res,
                         "share_url": result_share_url,
                     }
+                elif isinstance(share_res, dict) and share_res.get("reason") == "restricted":
+                    return {**share_res, "db_id": db_id}
                 elif isinstance(share_res, dict) and share_res.get("status") == "margin_limited":
                     # margin / 405 风控 → 入队，每 5 分钟补分享
                     limit_reason = share_res.get("limit_reason", "margin")
@@ -1461,6 +1454,10 @@ class P115Service:
         create_task_subdir: bool = True
     ):
         """Internal logic for saving a 115 share link (no locking)"""
+        # 在队列中等待期间，前一个任务可能刚刚触发限制。
+        if self.is_restricted:
+            return {"status": "pending", "reason": "restricted", "share_url": share_url,
+                    "metadata": metadata or {}, "db_id": db_id}
         if not self.client:
             logger.warning("P115Client not initialized, cannot save link")
             return None
@@ -1847,36 +1844,8 @@ class P115Service:
             # 检查是否由于账号限制导致失败
             if "限制接收" in error_msg:
                 logger.warning(f"🚫 触发 115 接收限制: {share_url}")
-                await self.set_restriction(hours=1.0) # 设置 1 小时全局限制
-                
-                if db_id:
-                    return {
-                        "status": "pending",
-                        "reason": "restricted",
-                        "share_url": share_url,
-                        "metadata": metadata or {},
-                        "db_id": db_id
-                    }
-
-                from sqlalchemy import select as sa_select
-                async with async_session() as session:
-                    existing = await session.execute(
-                        sa_select(PendingLink).where(PendingLink.share_url == share_url)
-                    )
-                    existing_task = existing.scalars().first()
-                    if existing_task:
-                        logger.info(f"♻️ 发现已有等待任务 (id={existing_task.id})，复用现有记录: {share_url}")
-                        db_id = existing_task.id
-                    else:
-                        new_task = PendingLink(
-                            share_url=share_url,
-                            metadata_json=metadata or {},
-                            status="restricted"
-                        )
-                        session.add(new_task)
-                        await session.commit()
-                        db_id = new_task.id
-                
+                await self.set_restriction(hours=1.0)
+                # 先由调用方切换账号；只有最终仍需轮询的 TG 链接才写入 PendingLink。
                 return {
                     "status": "pending",
                     "reason": "restricted",
@@ -2862,7 +2831,7 @@ class P115Service:
             error_msg = str(e)
             if "限制分享" in error_msg:
                 logger.warning(f"🚫 触发 115 分享限制")
-                self.set_restriction(hours=1.0)
+                await self.set_restriction(hours=1.0)
                 return {
                     "status": "pending",
                     "reason": "restricted",

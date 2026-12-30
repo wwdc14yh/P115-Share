@@ -12,7 +12,7 @@ from aiohttp_socks import (
 )
 from html.parser import HTMLParser
 from app.core.config import settings
-from app.services.p115 import p115_service
+from app.services.account_manager import get_scheduled_service
 from app.services.mh_decrypt import resolve_display_share_url
 from loguru import logger
 import aiohttp
@@ -38,16 +38,9 @@ class _TelegraphPageParser(HTMLParser):
     def handle_data(self, data):
         self.text_parts.append(data)
 
-def _get_svc():
-    """获取当前最优 P115Service（负载均衡调度），降级到全局单例"""
-    try:
-        from app.services.account_manager import account_manager
-        svc = account_manager.get_primary_service()
-        if svc:
-            return svc, account_manager
-    except Exception:
-        pass
-    return p115_service, None
+def _get_svc(command_mode="share"):
+    preferred_id = settings.DIRECT_SAVE_ACCOUNT_ID if command_mode == "save" else None
+    return get_scheduled_service(preferred_id)
 
 class TGService:
     # 60s 内同一链接去重窗口（秒）
@@ -68,10 +61,11 @@ class TGService:
             self.init_bot(settings.TG_BOT_TOKEN)
 
     async def _save_with_account_failover(self, svc, acct_mgr, save_operation):
-        """月度额度不足时跳过当前账号，并在其他可用账号上重试转存。"""
+        """受限或月度额度不足时切换账号，同一条链接每个账号最多尝试一次。"""
         attempted_account_ids = set()
         current_svc = svc
         last_result = None
+        restricted_result = None
 
         while current_svc:
             account = current_svc.account
@@ -81,7 +75,9 @@ class TGService:
             if account_id is not None:
                 attempted_account_ids.add(account_id)
 
-            if current_svc.is_storage_quota_limited:
+            if current_svc.is_restricted:
+                last_result = {"status": "pending", "reason": "restricted"}
+            elif current_svc.is_storage_quota_limited:
                 last_result = {
                     "status": "error",
                     "error_type": "storage_quota",
@@ -91,22 +87,49 @@ class TGService:
             else:
                 last_result = await save_operation(current_svc)
 
-            if not isinstance(last_result, dict) or last_result.get("error_type") != "storage_quota":
+            if not isinstance(last_result, dict):
                 return last_result, current_svc
-
-            reset_time = last_result.get("reset_time") or 0
-            if acct_mgr and account_id is not None and reset_time:
-                await acct_mgr.mark_storage_quota_limited(account_id, float(reset_time))
+            if last_result.get("status") == "pending" and last_result.get("reason") == "restricted":
+                restricted_result = last_result
+            elif last_result.get("error_type") == "storage_quota":
+                reset_time = last_result.get("reset_time") or 0
+                if acct_mgr and account_id is not None and reset_time:
+                    await acct_mgr.mark_storage_quota_limited(account_id, float(reset_time))
+            else:
+                return last_result, current_svc
 
             if not acct_mgr:
                 break
             current_svc = acct_mgr.get_service_for_retry(attempted_account_ids)
             if current_svc and current_svc.account:
+                logger.info(f"🔄 转存切换账号: [{account_id}] → [{current_svc.account.id}]")
                 asyncio.create_task(acct_mgr.update_last_used(current_svc.account.id))
 
+        if restricted_result:
+            return restricted_result, svc
         if isinstance(last_result, dict) and last_result.get("error_type") == "storage_quota":
             last_result["message"] = "所有可用账号的本月存储额度不足，暂无法转存"
         return last_result, current_svc or svc
+
+    async def _queue_restricted_link(self, message, share_url, metadata):
+        """所有可选账号都无法转存时，才为该链接创建一条可恢复的轮询任务。"""
+        from app.core.database import async_session
+        from app.models.schema import PendingLink
+        from sqlalchemy import select
+
+        async with async_session() as session:
+            existing = await session.scalar(select(PendingLink).where(
+                PendingLink.share_url == share_url, PendingLink.status == "restricted"
+            ))
+            task = existing or PendingLink(share_url=share_url, metadata_json=metadata, status="restricted")
+            if not existing:
+                session.add(task)
+                await session.commit()
+            pending = {"status": "pending", "reason": "restricted", "share_url": share_url,
+                       "metadata": task.metadata_json, "db_id": task.id}
+        if not existing:
+            asyncio.create_task(self.poll_pending_link(message, pending))
+        return pending
 
     def init_bot(self, token: str):
         """Synchronous initialization for startup or immediate use. 
@@ -515,15 +538,6 @@ class TGService:
         total_links = len(share_urls)
         logger.info(f"🎯 发现 {total_links} 个 115 链接，开始批量处理 (模式: {command_mode})...")
 
-        # 通过负载均衡选择本次处理使用的账号（用列表包装，闭包内可重新赋值）
-        _svc_box, _acct_mgr_box = [None], [None]
-        _svc_box[0], _acct_mgr_box[0] = _get_svc()
-        if _acct_mgr_box[0] and _svc_box[0].account:
-            asyncio.create_task(_acct_mgr_box[0].update_last_used(_svc_box[0].account.id))
-
-        # 通知 P115 服务有来自 TG 的实时活动，以便批量任务进行让步
-        _svc_box[0].update_tg_activity()
-
         status_msg = await message.answer(f"⌛️ 正在处理 {total_links} 个链接，请稍候...")
 
         # Prepare metadata entities common logic
@@ -538,18 +552,6 @@ class TGService:
         processed_links = {} # {original_url: share_link}
 
         async def process_single_link(share_url, index, segment_info=None):
-            nonlocal _svc_box, _acct_mgr_box
-            # 每次处理前检查当前 svc 是否被风控，被风控则立即切换账号
-            if _svc_box[0].is_restricted:
-                new_svc, new_acct_mgr = _get_svc()
-                if new_svc is not _svc_box[0]:
-                    logger.info(f"🔄 账号风控，批次内切换账号: [{getattr(_svc_box[0].account, 'id', '?')}] → [{getattr(new_svc.account, 'id', '?')}]")
-                    _svc_box[0] = new_svc
-                    _acct_mgr_box[0] = new_acct_mgr
-                    if new_acct_mgr and new_svc.account:
-                        asyncio.create_task(new_acct_mgr.update_last_used(new_svc.account.id))
-            svc = _svc_box[0]
-            acct_mgr = _acct_mgr_box[0]
             try:
                 # Clean description for folder/link naming
                 clean_description = full_text
@@ -566,6 +568,19 @@ class TGService:
                     "entities": segment_info["entities"] if segment_info else ser_entities,
                     "command_mode": command_mode
                 }
+
+                svc, acct_mgr = _get_svc(command_mode)
+                if svc is None:
+                    if not acct_mgr or acct_mgr.is_pool_restricted:
+                        return await self._queue_restricted_link(message, share_url, metadata), None
+                    accounts = acct_mgr.get_all_services()
+                    if accounts and all(s.is_storage_quota_limited for s in accounts):
+                        return {"error_type": "storage_quota", "message": "所有可用账号的本月存储额度不足，暂无法转存"}, None
+                    return {"error_type": "unavailable", "message": "没有可用的 115 账号，请检查启用和登录状态"}, None
+
+                svc.update_tg_activity()
+                if acct_mgr:
+                    asyncio.create_task(acct_mgr.update_last_used(svc.account.id))
 
                 if command_mode == "share":
                     share_status = await svc.get_share_status(share_url)
@@ -597,37 +612,13 @@ class TGService:
                         await message.reply(f"🔔 链接保存成功！\n原链接: {display_url}\n新分享: {history_share_link}")
                         return True, history_share_link
 
-                # 1. Check restriction & queue status
-                q_size = svc.queue_size
-                is_restricted = svc.is_restricted
-
-                # 探测恢复逻辑：如果处于限制中，仅检查链接合法性，但不直接清除全局标志
-                probing = False
-                if is_restricted:
-                    logger.info(f"🕵️ 限制期间嗅探探测: {share_url}")
-                    status = await svc.get_share_status(share_url)
-                    if status and not status.get("is_prohibited"):
-                        logger.info("📡 嗅探发现链接有效，由于当前处于受限状态，将该链接作为’探路探测’执行...")
-                        probing = True
-                    else:
-                        await message.reply("⏳ 115 账号当前处于接收限制中，系统将在解封后自动处理该链接。")
-                        return # 链接无效或确认为持续受限（API不通）
-
-                if not probing and (q_size > 0 or svc.is_busy):
-                    position = q_size + (1 if svc.is_busy else 0)
+                if svc.queue_size > 0 or svc.is_busy:
+                    position = svc.queue_size + (1 if svc.is_busy else 0)
                     await message.reply(f"⏳ 系统繁忙，您的请求已加入队列（当前排在第 {position} 位），请稍候...")
-
-                # 2. Save link with metadata
-                # Determine correct service for saving
-                save_svc = svc
-                if command_mode == "save" and settings.DIRECT_SAVE_ACCOUNT_ID and acct_mgr:
-                    custom_svc = acct_mgr.get_service(settings.DIRECT_SAVE_ACCOUNT_ID)
-                    if custom_svc and custom_svc.is_connected:
-                        save_svc = custom_svc
 
                 if command_mode == "save":
                     save_res, save_svc = await self._save_with_account_failover(
-                        save_svc,
+                        svc,
                         acct_mgr,
                         lambda candidate: candidate.save_share_link(
                             share_url,
@@ -654,13 +645,8 @@ class TGService:
                             await message.reply("⚠️ 此分享链接为大包，已跳过处理")
                             return "skipped", None
                         elif save_res.get("status") == "pending":
-                            reason = save_res.get("reason", "auditing")
-                            display_url = resolve_display_share_url(share_url, save_res)
-                            if reason == "restricted":
-                                logger.info(f"🚫 账号受限排队中: {display_url}")
-                            else:
-                                logger.info(f"🔍 分享链接正在审核中: {display_url}")
-                            
+                            if save_res.get("reason") == "restricted":
+                                return await self._queue_restricted_link(message, share_url, metadata), None
                             asyncio.create_task(self.poll_pending_link(message, save_res))
                             return save_res, None
                         elif save_res.get("status") == "error":
@@ -706,14 +692,8 @@ class TGService:
                         await message.reply(msg_text)
                         return "skipped", None
                     elif save_res.get("status") == "pending":
-                        # Handle different pending reasons
-                        reason = save_res.get("reason", "auditing")
-                        display_url = resolve_display_share_url(share_url, save_res)
-                        if reason == "restricted":
-                            logger.info(f"🚫 账号受限排队中: {display_url}")
-                        else:
-                            logger.info(f"🔍 分享链接正在审核中: {display_url}")
-                        
+                        if save_res.get("reason") == "restricted":
+                            return await self._queue_restricted_link(message, share_url, metadata), None
                         asyncio.create_task(self.poll_pending_link(message, save_res))
                         return save_res, None
                     elif save_res.get("status") == "margin_limited":
@@ -847,7 +827,7 @@ class TGService:
                                 "photo_id": photo.file_id if photo else None
                             }
                         )
-            elif res == "pending":
+            elif isinstance(res, dict) and res.get("status") == "pending":
                 pending_count += 1
             elif res == "skipped":
                 skip_count += 1
@@ -911,7 +891,7 @@ class TGService:
             # Final notification for batch
             result_text = f"✅ 批量处理完成！\n\n成功: {success_count}\n"
             if pending_count:
-                result_text += f"⏳ 审核/快照中 (转换后自动发布): {pending_count}\n"
+                result_text += f"⏳ 排队等待处理: {pending_count}\n"
             if skip_count:
                 result_text += f"⏭️ 已跳过 (大包限制): {skip_count}\n"
             if failed_count:
@@ -964,6 +944,7 @@ class TGService:
         share_url = pending_info["share_url"]
         metadata = pending_info.get("metadata", {})
         reason = pending_info.get("reason", "auditing")
+        command_mode = metadata.get("command_mode", "share")
 
         # 正在生成快照或受限的链接轮询频率较低
         if reason == "snapshotting":
@@ -971,7 +952,7 @@ class TGService:
         elif reason == "restricted":
             interval = 3600
             if not silent:
-                await message.reply(f"⚠️ 触发 115 账号限制（接收/分享），该链接已进入排队，将每小时尝试一次。或者您可以发来一个新的有效链接，系统将通过该链接嗅探限制是否解除。\n链接: {share_url}")
+                await message.reply(f"⚠️ 暂无可用的 115 账号，该链接已排队，有账号恢复后将自动处理。\n链接: {share_url}")
         else:
             interval = 300
 
@@ -1017,23 +998,23 @@ class TGService:
             else:
                 current_interval = interval
 
-            # 每次轮询重新选择最优账号
-            if scheduled_review:
-                svc, acct_mgr = scheduled_svc, None
-            else:
-                svc, acct_mgr = _get_svc()
-
-            if reason == "restricted":
-                # 分布休眠以便能实时响应全局限制的消除
-                slept = 0
-                while slept < current_interval:
-                    if not svc.is_restricted:
-                        logger.info(f"🔓 检测到全局限制已解除，立即触发队列重试: {share_url}")
+            if reason == "restricted" and not scheduled_review:
+                # 等待期间备用账号也可能完成验证或解除限制，不能只盯住原账号。
+                for _ in range(0, current_interval, 5):
+                    svc, acct_mgr = _get_svc(command_mode)
+                    if svc is not None:
                         break
                     await asyncio.sleep(5)
-                    slept += 5
+                else:
+                    continue
             else:
                 await asyncio.sleep(current_interval)
+                if scheduled_review:
+                    svc, acct_mgr = scheduled_svc, None
+                else:
+                    svc, acct_mgr = _get_svc(command_mode)
+                    if svc is None:
+                        continue
 
             logger.info(f"🔄 正在进行第 {attempt}/{max_attempts} 次审核状态检查: {share_url}")
             status_info = await svc.get_share_status(share_url)
@@ -1074,14 +1055,7 @@ class TGService:
                     await self._complete_scheduled_share_review(svc, pending_info)
                     return
 
-                # 如果之前处于受限状态，尝试转存前先清理限制标志（如果还没过时间，但外部可能解除了）
-                if reason == "restricted":
-                    svc.clear_restriction()
-
                 logger.info(f"🎉 链接可以开始处理 (status: {status_info['share_state']}): {share_url}")
-                
-                # Check command mode
-                command_mode = metadata.get("command_mode", "share")
 
                 if (
                     command_mode == "share"
@@ -1103,19 +1077,12 @@ class TGService:
                     await self._delete_pending_task(pending_info.get("db_id"))
                     return
                 
-                # Determine correct service
-                save_svc = svc
-                if command_mode == "save" and settings.DIRECT_SAVE_ACCOUNT_ID and acct_mgr:
-                    custom_svc = acct_mgr.get_service(settings.DIRECT_SAVE_ACCOUNT_ID)
-                    if custom_svc and custom_svc.is_connected:
-                        save_svc = custom_svc
-
-                if acct_mgr and save_svc.account:
-                    asyncio.create_task(acct_mgr.update_last_used(save_svc.account.id))
+                if acct_mgr and svc.account:
+                    asyncio.create_task(acct_mgr.update_last_used(svc.account.id))
 
                 if command_mode == "save":
                     save_res, save_svc = await self._save_with_account_failover(
-                        save_svc,
+                        svc,
                         acct_mgr,
                         lambda candidate: candidate.save_share_link(
                             share_url,
@@ -1958,7 +1925,7 @@ class TGService:
                 restricted_tasks = [t for t in deduped_tasks if t.status == "restricted"]
                 if restricted_tasks:
                     svc, _ = _get_svc()
-                    if svc.is_restricted:
+                    if svc is None:
                         summary_msg = f"目前 115 云盘账号已被限制接收分享文件，共有 {len(restricted_tasks)} 个链接已进入排队队列，将在检测到解除限制后，开始处理队列中的任务。"
                         await self.send_admin_msg(summary_msg)
                 
