@@ -47,6 +47,7 @@ class LinkHistory(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     original_url: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     share_link: Mapped[str] = mapped_column(Text)
+    share_account_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 class ExcelTask(Base):

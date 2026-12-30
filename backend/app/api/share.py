@@ -3,7 +3,7 @@ import json
 from fastapi import APIRouter, Depends, Query, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from typing import Optional
-from app.services.account_manager import account_manager
+from app.services.account_manager import account_manager, share_account_name
 from app.core.config import settings
 from app.core.database import async_session
 from app.models.schema import ShareAnalysisResult, ShareAnalysisState, P115Account, SharePushTask
@@ -772,6 +772,8 @@ async def perform_push_task(task_id: int):
 
         share_ids = task.share_ids
         channel_id = task.channel_id
+        svc = await account_manager.get_service_by_id(task.account_id)
+        account_name = share_account_name(svc) if svc else f"账号 #{task.account_id}"
 
         for idx, share_id in enumerate(share_ids):
             # 检查任务状态
@@ -811,7 +813,7 @@ async def perform_push_task(task_id: int):
 
                 msg_text += f"📊 大小: {row.size_text}\n"
                 msg_text += f"📅 分享时间: {row.create_time}\n"
-                msg_text += f"👥 接收次数: {row.receive_count}"
+                msg_text += f"👥 接收次数: {row.receive_count}\n\n👤 分享账号：{account_name}"
 
                 await tg_service.bot.send_message(
                     chat_id=channel_id,

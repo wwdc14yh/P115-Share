@@ -8,7 +8,7 @@ from loguru import logger
 from sqlalchemy import select, update, delete, func
 from app.core.database import async_session
 from app.models.schema import ExcelTask, ExcelTaskItem
-from app.services.account_manager import get_scheduled_service
+from app.services.account_manager import get_scheduled_service, share_account_name
 from app.services.tg_bot import tg_service
 from app.core.config import settings
 
@@ -911,6 +911,7 @@ class ExcelBatchService:
 
             # --- Strategy: Push ---
             if strategy == "push":
+                metadata["share_account_name"] = "未使用（原链接直发）"
                 url_with_code = original_url
                 if clean_code and "?password=" not in url_with_code:
                     url_with_code = f"{original_url}?password={clean_code}"
@@ -982,7 +983,7 @@ class ExcelBatchService:
 
             # --- Strategy: Transfer (Original Logic) ---
             # 1. Check history first
-            history_url = await svc.get_history_link(original_url)
+            history_url = await svc.get_history_link(original_url, metadata=metadata)
             if history_url:
                 item.status = "成功"
                 item.error_msg = None
@@ -1024,6 +1025,7 @@ class ExcelBatchService:
                             link_to_store = json.dumps(all_links) if len(all_links) > 1 else all_links[0]
 
                             await svc.save_history_link(original_url, all_links)
+                            metadata["share_account_name"] = share_account_name(svc)
                             if acct_mgr and svc.account:
                                 asyncio.create_task(acct_mgr.update_last_used(svc.account.id))
                             item.new_share_url = link_to_store
@@ -1035,7 +1037,7 @@ class ExcelBatchService:
                                 if item.item_metadata:
                                     await tg_service.broadcast_to_channels({original_url: all_links, "{{share_link}}": all_links}, metadata, channel_ids=target_channels)
                                 else:
-                                    await tg_service.broadcast_to_channels({original_url: all_links, "{{share_link}}": all_links}, {"full_text": f"资源名称：{item.title or '未知'}\n分享链接：{{{{share_link}}}}"}, channel_ids=target_channels)
+                                    await tg_service.broadcast_to_channels({original_url: all_links, "{{share_link}}": all_links}, {"share_account_name": share_account_name(svc), "full_text": f"资源名称：{item.title or '未知'}\n分享链接：{{{{share_link}}}}"}, channel_ids=target_channels)
                         else:
                             item.status = "失败"
                             item.error_msg = "转存成功但生成分享链接返回为空"
@@ -1183,7 +1185,7 @@ class ExcelBatchService:
             try:
                 await tg_service.broadcast_to_channels(
                     {"{{share_link}}": share_link},
-                    {"full_text": f"资源名称：{new_folder_name}\n分享链接：{{{{share_link}}}}"},
+                    {"share_account_name": share_account_name(svc), "full_text": f"资源名称：{new_folder_name}\n分享链接：{{{{share_link}}}}"},
                     channel_ids=target_channels
                 )
             except Exception as push_err:

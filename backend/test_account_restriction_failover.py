@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core import database
 from app.core.config import settings
-from app.models.schema import ExcelTask, ExcelTaskItem, PendingLink
+from app.models.schema import ExcelTask, ExcelTaskItem, LinkHistory, PendingLink
 from app.services import account_manager, excel_batch, p115, tg_bot
 
 
@@ -104,7 +104,7 @@ async def test_batch_start_uses_pool_not_legacy_restriction(monkeypatch):
 async def sessions(monkeypatch):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
-        for model in (ExcelTask, ExcelTaskItem, PendingLink):
+        for model in (ExcelTask, ExcelTaskItem, LinkHistory, PendingLink):
             await conn.run_sync(model.__table__.create)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     for module in (database, excel_batch, p115):
@@ -246,3 +246,43 @@ async def test_exhausted_pool_keeps_batch_row_but_allows_push(monkeypatch, sessi
         else:
             assert (task.status, item.status, task.current_row) == ("paused", "待处理", 1)
             excel_batch.tg_service.broadcast_to_channels.assert_not_called()
+
+
+async def test_telegram_labels_actual_share_account_even_when_reusing_history(monkeypatch, sessions):
+    manager = make_pool()
+    first, backup = manager.get_all_services()
+    monkeypatch.setattr(account_manager, "account_manager", manager)
+    first.get_share_status = AsyncMock(return_value={})
+    first.save_and_share = AsyncMock(return_value={"status": "pending", "reason": "restricted"})
+    backup.save_and_share = AsyncMock(return_value={"status": "success", "share_link": "https://115.com/s/new"})
+    bot = tg_bot.TGService()
+    bot.bot = AsyncMock()
+    bot._get_enabled_broadcast_channels = lambda _: [{"id": "normal"}, {"id": "brief", "concise": True}]
+    for _ in range(2):
+        message = save_message()
+        message.text = "/share https://115.com/s/abc"
+        await bot.handle_message(message)
+        assert "分享账号：test-2" in message.reply.await_args.args[0]
+        assert bot.bot.send_message.await_count == 2
+        for call in bot.bot.send_message.await_args_list:
+            text = call.kwargs.get("text") or call.args[1]
+            assert text.count("分享账号：test-2") == 1 and "test-1" not in text
+            assert "https://115.com/s/new" in text
+        bot.bot.reset_mock()
+    backup.save_and_share.assert_awaited_once()
+
+
+async def test_photo_and_multi_part_messages_keep_account_label():
+    bot = tg_bot.TGService()
+    bot.bot = AsyncMock()
+    bot._get_enabled_broadcast_channels = lambda _: [{"id": "photo"}, {"id": "brief", "concise": True}]
+    links = ["https://115.com/s/one", "https://115.com/s/two"]
+    await bot.broadcast_to_channels(
+        {"original": links, "{{share_link}}": links},
+        {"full_text": "original" + "🍀" * 520, "photo_id": "photo", "share_account_name": "备用"},
+    )
+    caption = bot.bot.send_photo.await_args.kwargs["caption"]
+    assert bot._get_utf16_len(caption) <= 1024 and caption.endswith("分享账号：备用")
+    bot.bot.send_message.assert_awaited_once()
+    text = bot.bot.send_message.await_args.args[1]
+    assert text.endswith("分享账号：备用") and all(link in text for link in links)

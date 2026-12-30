@@ -12,6 +12,15 @@ from app.core.database import async_session
 from app.models.schema import P115Account, ShareAnalysisResult, ShareAnalysisState, SystemSettings
 
 
+def share_account_name(svc) -> str:
+    """只使用账号管理中的显示名称，不从登录凭据中取值。"""
+    account = getattr(svc, "account", None)
+    if account is None:
+        return "默认账号"
+    name = " ".join((getattr(account, "name", None) or "").split())
+    return name[:100] or f"账号 #{account.id}"
+
+
 class AccountManager:
     """115网盘账号管理器（单例）"""
 

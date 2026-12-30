@@ -12,7 +12,7 @@ from aiohttp_socks import (
 )
 from html.parser import HTMLParser
 from app.core.config import settings
-from app.services.account_manager import get_scheduled_service
+from app.services.account_manager import get_scheduled_service, share_account_name
 from app.services.mh_decrypt import resolve_display_share_url
 from loguru import logger
 import aiohttp
@@ -549,7 +549,7 @@ class TGService:
                 except AttributeError:
                     ser_entities.append(dict(e))
 
-        processed_links = {} # {original_url: share_link}
+        share_accounts: dict[str, str] = {}
 
         async def process_single_link(share_url, index, segment_info=None):
             try:
@@ -602,14 +602,14 @@ class TGService:
                 if command_mode == "share" and not (
                     share_status and share_status.get("is_pending")
                 ):
-                    history_share_link = await svc.get_history_link(share_url)
+                    history_share_link = await svc.get_history_link(share_url, metadata=metadata)
 
                     if history_share_link:
                         logger.info(f"✨ [{index}/{total_links}] 发现历史记录: {share_url}")
-                        processed_links[share_url] = history_share_link
+                        share_accounts[share_url] = metadata["share_account_name"]
                         display_url = resolve_display_share_url(share_url)
-                        await message.reply(f"✅ 处理成功！\n长期分享链接：\n{history_share_link}")
-                        await message.reply(f"🔔 链接保存成功！\n原链接: {display_url}\n新分享: {history_share_link}")
+                        await message.reply(f"✅ 处理成功！\n👤 分享账号：{share_accounts[share_url]}\n长期分享链接：\n{history_share_link}")
+                        await message.reply(f"🔔 链接保存成功！\n👤 分享账号：{share_accounts[share_url]}\n原链接: {display_url}\n新分享: {history_share_link}")
                         return True, history_share_link
 
                 if svc.queue_size > 0 or svc.is_busy:
@@ -674,18 +674,18 @@ class TGService:
                         share_link = save_res.get("share_link")
                         if share_link:
                             await svc.save_history_link(share_url, share_link)
-                            processed_links[share_url] = share_link
+                            share_accounts[share_url] = share_account_name(svc)
                             
                             # 处理递归保存中间产生的链接
                             recursive_links = save_res.get("recursive_links", [])
                             if recursive_links:
                                 links_text = "\n".join([f"分卷 {idx}: {link}" for idx, link in enumerate(recursive_links, 1)])
-                                await message.reply(f"📦 递归保存中产生的中间链接：\n{links_text}")
+                                await message.reply(f"👤 分享账号：{share_accounts[share_url]}\n📦 递归保存中产生的中间链接：\n{links_text}")
 
                             # Send detailed success messages to sender
                             display_url = resolve_display_share_url(share_url, save_res)
-                            await message.reply(f"✅ 处理成功！\n长期分享链接：\n{share_link}")
-                            await message.reply(f"🔔 链接保存成功！\n原链接: {display_url}\n新分享: {share_link}")
+                            await message.reply(f"✅ 处理成功！\n👤 分享账号：{share_accounts[share_url]}\n长期分享链接：\n{share_link}")
+                            await message.reply(f"🔔 链接保存成功！\n👤 分享账号：{share_accounts[share_url]}\n原链接: {display_url}\n新分享: {share_link}")
                             return True, share_link
                     elif save_res.get("status") == "skipped":
                         msg_text = "⚠️ 此分享链接为大包，已跳过处理"
@@ -809,8 +809,9 @@ class TGService:
                 if share_link:
                     if target_segment:
                         await self.broadcast_to_channels(
-                            {url: share_link}, 
+                            {url: share_link},
                             {
+                                "share_account_name": share_accounts.get(url, "未使用（原链接直发）"),
                                 "full_text": target_segment["text"],
                                 "entities": target_segment["entities"],
                                 "photo_id": target_segment["photo_id"]
@@ -822,6 +823,7 @@ class TGService:
                         await self.broadcast_to_channels(
                             {url: share_link},
                             {
+                                "share_account_name": share_accounts.get(url, "未使用（原链接直发）"),
                                 "full_text": broadcast_text,
                                 "entities": ser_entities,
                                 "photo_id": photo.file_id if photo else None
@@ -913,6 +915,8 @@ class TGService:
             try:
                 admin_msg = f"📢 用户 {message.chat.id} 提交了 {total_links} 个链接\n\n"
                 admin_msg += f"成功: {success_count}\n"
+                if share_accounts:
+                    admin_msg += "👤 分享账号：" + "、".join(dict.fromkeys(share_accounts.values())) + "\n"
                 if pending_count:
                     admin_msg += f"⏳ 审核中: {pending_count}\n"
                 if failed_count:
@@ -1064,6 +1068,7 @@ class TGService:
                     and status_info.get("is_long_term")
                 ):
                     logger.info(f"⏭️ 审核通过的链接为长期有效，跳过转存并推送原链接: {share_url}")
+                    metadata = {**metadata, "share_account_name": "未使用（原链接直发）"}
                     await self.broadcast_to_channels({share_url: share_url}, metadata)
                     success_text = f"✅ 审核通过！此链接为长期分享，已跳过转存并推送原链接：\n{share_url}"
                     is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
@@ -1146,11 +1151,11 @@ class TGService:
                     
                     if share_link:
                         await svc.save_history_link(share_url, share_link)
-                        # Broadcast single successful link from poll
+                        metadata = {**metadata, "share_account_name": share_account_name(svc)}
                         await self.broadcast_to_channels({share_url: share_link}, metadata)
                         
                         # Use the title if available or a generic success msg
-                        success_text = f"✅ 处理完成！\n原链接: {display_url}\n新分享: {share_link}"
+                        success_text = f"✅ 处理完成！\n👤 分享账号：{share_account_name(svc)}\n原链接: {display_url}\n新分享: {share_link}"
                         
                         # 管理员通知不受 silent 影响（除非 chat ID 本身就是管理员）
                         is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
@@ -1356,6 +1361,8 @@ class TGService:
             
         full_text = metadata.get("full_text", "")
         photo_id = metadata.get("photo_id")
+        account_name = metadata.get("share_account_name")
+        footer = f"\n\n👤 分享账号：{account_name}" if account_name else ""
 
         # Handle remove_image setting: if enabled and not in concise mode, 
         # force sending as text-only message by stripping the photo_id.
@@ -1365,7 +1372,8 @@ class TGService:
 
         # 频道推送去掉机器人命令前缀，避免出现 "/share https://..."
         full_text, entities_raw = self._strip_bot_command_prefix(full_text, entities_raw)
-        share_links_map = self._expand_broadcast_link_map(share_links_map, metadata)
+        if not is_concise:
+            share_links_map = self._expand_broadcast_link_map(share_links_map, metadata)
         
         from aiogram.types import MessageEntity
         entities = []
@@ -1380,7 +1388,7 @@ class TGService:
             if metadata.get("scheduled_share_per_file") and full_text:
                 await self.bot.send_message(
                     channel_id,
-                    text=full_text,
+                    text=full_text + footer,
                     disable_web_page_preview=False,
                 )
                 logger.info(
@@ -1393,10 +1401,10 @@ class TGService:
                 for original_url, share_link in share_links_map.items():
                     if isinstance(share_link, list) and len(share_link) > 1:
                         links_text = "\n".join([f"分卷 {i+1}：{lnk}" for i, lnk in enumerate(share_link)])
-                        await self.bot.send_message(channel_id, f"✅ 处理成功！\n{links_text}")
+                        await self.bot.send_message(channel_id, f"✅ 处理成功！\n{links_text}{footer}")
                     else:
                         actual_link = share_link[0] if isinstance(share_link, list) and share_link else share_link
-                        await self.bot.send_message(channel_id, f"✅ 处理成功！\n链接：{actual_link}")
+                        await self.bot.send_message(channel_id, f"✅ 处理成功！\n链接：{actual_link}{footer}")
                 return
 
             # Batch replacement logic
@@ -1460,7 +1468,7 @@ class TGService:
             new_text, new_entities = self._update_access_codes(new_text, new_entities, share_links_map)
 
             if photo_id:
-                max_len_utf16 = 1024
+                max_len_utf16 = 1024 - self._get_utf16_len(footer)
                 current_len_utf16 = self._get_utf16_len(new_text)
                 if current_len_utf16 > max_len_utf16:
                     new_text_encoded = new_text.encode('utf-16-le')
@@ -1478,13 +1486,13 @@ class TGService:
                 await self.bot.send_photo(
                     channel_id, 
                     photo=photo_id, 
-                    caption=new_text,
+                    caption=new_text + footer,
                     caption_entities=new_entities
                 )
             else:
                 await self.bot.send_message(
                     channel_id, 
-                    text=new_text,
+                    text=new_text + footer,
                     entities=new_entities,
                     disable_web_page_preview=False
                 )
@@ -1757,12 +1765,17 @@ class TGService:
             is_concise = chan.get("concise", False)
             if is_concise:
                 # Concise mode: Every success link gets a separate simple message
+                sent = set()
                 for original_url, share_link in share_links_map.items():
+                    key = tuple(share_link) if isinstance(share_link, list) else share_link
+                    if key in sent:
+                        continue
+                    sent.add(key)
                     temp_meta = metadata.copy()
                     temp_meta["share_url"] = original_url
                     await self._post_to_single_channel_batch(
                         chan,
-                        {share_link: share_link},
+                        {original_url: share_link},
                         temp_meta,
                         raise_on_error=raise_on_error,
                     )
@@ -1861,7 +1874,7 @@ class TGService:
                 if channels:
                     await self.broadcast_to_channels(
                         {pending_info["share_url"]: pending_info["share_url"]},
-                        metadata,
+                        {**metadata, "share_account_name": metadata.get("share_account_name") or share_account_name(svc)},
                         channel_ids=channels,
                         raise_on_error=bool(review_info.get("sunflower_mode")),
                     )

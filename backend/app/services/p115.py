@@ -3,6 +3,7 @@ from p115client.fs import P115FileSystem
 from p115client.util import share_extract_payload, complete_url
 from p115client.tool import share_iterdir_walk
 from app.core.config import settings
+from app.services.account_manager import share_account_name
 from loguru import logger
 import asyncio
 import time
@@ -1405,9 +1406,10 @@ class P115Service:
             from app.services.tg_bot import tg_service
             from app.services.mh_decrypt import resolve_display_share_url
             if tg_service:
+                metadata = {**metadata, "share_account_name": share_account_name(self)}
                 display_url = resolve_display_share_url(original_url) or resolve_display_share_url(share_url) or share_url
                 await tg_service.send_admin_msg(
-                    f"✅ 分享排队任务已完成！\n"
+                    f"✅ 分享排队任务已完成！\n👤 分享账号：{share_account_name(self)}\n"
                     f"原链接: {display_url}\n"
                     f"新分享: {share_link}"
                 )
@@ -3038,7 +3040,7 @@ class P115Service:
         await self._cleanup_save_directory_internal()
         await self._cleanup_recycle_bin_internal()
 
-    async def get_history_link(self, original_url: str) -> Optional[Union[str, list[str]]]:
+    async def get_history_link(self, original_url: str, *, metadata: Optional[dict] = None) -> Optional[Union[str, list[str]]]:
         """Check if a link has been processed before. Returns string or list of strings."""
         try:
             import json
@@ -3049,6 +3051,8 @@ class P115Service:
                 )
                 record = result.scalar_one_or_none()
                 if record:
+                    if metadata is not None:
+                        metadata["share_account_name"] = record.share_account_name or "未知（历史记录）"
                     link_val = record.share_link
                     if link_val.startswith("[") and link_val.endswith("]"):
                         try:
@@ -3083,8 +3087,10 @@ class P115Service:
                 record = existing.scalar_one_or_none()
                 if record:
                     record.share_link = link_to_store
+                    record.share_account_name = share_account_name(self)
                 else:
-                    new_record = LinkHistory(original_url=original_url, share_link=link_to_store)
+                    new_record = LinkHistory(original_url=original_url, share_link=link_to_store,
+                                             share_account_name=share_account_name(self))
                     session.add(new_record)
                 await session.commit()
                 logger.info(f"已保存历史记录: {original_url} -> {link_to_store[:50]}...")

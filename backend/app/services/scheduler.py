@@ -10,6 +10,7 @@ from datetime import datetime
 from app.core.config import settings
 from app.core.database import async_session
 from app.models.schema import ScheduledShareTask
+from app.services.account_manager import share_account_name
 from app.services.p115 import p115_service
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -771,6 +772,7 @@ async def _run_per_file_share_mode(
             )
 
             metadata = {
+                "share_account_name": share_account_name(svc),
                 "full_text": f"📄 定时逐条分享：{source_name}\n🔗 链接：{share_link}",
                 "entities": [],
                 "photo_id": None,
@@ -1058,6 +1060,7 @@ async def _run_sunflower_share_mode(svc, task_db, task_id: int, src_cid: int, it
             )
 
             metadata = {
+                "share_account_name": share_account_name(svc),
                 "full_text": f"🌻 葵花宝典定时分享：{source_name}\n🔗 链接：{share_link}",
                 "entities": [],
                 "photo_id": None,
@@ -1497,6 +1500,7 @@ async def _run_scheduled_share_task(task_id: int, *, already_claimed: bool = Fal
             full_text += f"🔗 链接: {share_link}"
 
             metadata = {
+                "share_account_name": share_account_name(svc),
                 "full_text": full_text,
                 "entities": [],
                 "photo_id": None
