@@ -111,21 +111,21 @@ class TGService:
             last_result["message"] = "所有可用账号的本月存储额度不足，暂无法转存"
         return last_result, current_svc or svc
 
-    async def _queue_restricted_link(self, message, share_url, metadata):
-        """所有可选账号都无法转存时，才为该链接创建一条可恢复的轮询任务。"""
+    async def _queue_retry_link(self, message, share_url, metadata, reason):
+        """账号受限或上游繁忙时，按链接复用已有轮询任务。"""
         from app.core.database import async_session
         from app.models.schema import PendingLink
         from sqlalchemy import select
 
         async with async_session() as session:
             existing = await session.scalar(select(PendingLink).where(
-                PendingLink.share_url == share_url, PendingLink.status == "restricted"
+                PendingLink.share_url == share_url, PendingLink.status.in_(("restricted", "upstream_busy"))
             ))
-            task = existing or PendingLink(share_url=share_url, metadata_json=metadata, status="restricted")
+            task = existing or PendingLink(share_url=share_url, metadata_json=metadata, status=reason)
             if not existing:
                 session.add(task)
                 await session.commit()
-            pending = {"status": "pending", "reason": "restricted", "share_url": share_url,
+            pending = {"status": "pending", "reason": task.status, "share_url": share_url,
                        "metadata": task.metadata_json, "db_id": task.id}
         if not existing:
             asyncio.create_task(self.poll_pending_link(message, pending))
@@ -572,7 +572,7 @@ class TGService:
                 svc, acct_mgr = _get_svc(command_mode)
                 if svc is None:
                     if not acct_mgr or acct_mgr.is_pool_restricted:
-                        return await self._queue_restricted_link(message, share_url, metadata), None
+                        return await self._queue_retry_link(message, share_url, metadata, "restricted"), None
                     accounts = acct_mgr.get_all_services()
                     if accounts and all(s.is_storage_quota_limited for s in accounts):
                         return {"error_type": "storage_quota", "message": "所有可用账号的本月存储额度不足，暂无法转存"}, None
@@ -645,8 +645,8 @@ class TGService:
                             await message.reply("⚠️ 此分享链接为大包，已跳过处理")
                             return "skipped", None
                         elif save_res.get("status") == "pending":
-                            if save_res.get("reason") == "restricted":
-                                return await self._queue_restricted_link(message, share_url, metadata), None
+                            if save_res.get("reason") in ("restricted", "upstream_busy"):
+                                return await self._queue_retry_link(message, share_url, metadata, save_res["reason"]), None
                             asyncio.create_task(self.poll_pending_link(message, save_res))
                             return save_res, None
                         elif save_res.get("status") == "error":
@@ -692,15 +692,15 @@ class TGService:
                         await message.reply(msg_text)
                         return "skipped", None
                     elif save_res.get("status") == "pending":
-                        if save_res.get("reason") == "restricted":
-                            return await self._queue_restricted_link(message, share_url, metadata), None
+                        if save_res.get("reason") in ("restricted", "upstream_busy"):
+                            return await self._queue_retry_link(message, share_url, metadata, save_res["reason"]), None
                         asyncio.create_task(self.poll_pending_link(message, save_res))
                         return save_res, None
                     elif save_res.get("status") == "margin_limited":
                         display_url = resolve_display_share_url(share_url, save_res)
                         logger.info(f"⏳ 分享排队 (限速/405)，已加入排队: {display_url}")
                         await message.reply(
-                            f"⏳ 分享暂受限或接口风控，文件已转存成功。\n"
+                            f"⏳ 分享服务繁忙或受限，文件已转存成功。\n"
                             f"系统将每 5 分钟自动补推分享链接（最多约 2.5 小时）。\n"
                             f"📋 当前排队: {svc.margin_queue_size} 个任务"
                         )
@@ -829,7 +829,7 @@ class TGService:
                                 "photo_id": photo.file_id if photo else None
                             }
                         )
-            elif isinstance(res, dict) and res.get("status") == "pending":
+            elif isinstance(res, dict) and res.get("status") in ("pending", "margin_limited"):
                 pending_count += 1
             elif res == "skipped":
                 skip_count += 1
@@ -861,12 +861,14 @@ class TGService:
                 reason = last_res.get("reason", "auditing")
                 if reason == "restricted":
                     await status_msg.edit_text("⏳ 115 账号当前处于接收限制中，系统将在解封后自动处理")
+                elif reason == "upstream_busy":
+                    await status_msg.edit_text("⏳ 115 服务暂时繁忙，链接已排队，5 分钟后自动重试。")
                 elif reason == "snapshotting":
                     await status_msg.edit_text("🔍 分享链接正在生成快照，系统将自动重试处理")
                 else:
                     await status_msg.edit_text("🔍 分享链接正在审核中，将在审核通过后，进行保存分享处理")
-            elif skip_count == 1:
-                # For single skipped link, delete the processing status message
+            elif skip_count == 1 or pending_count == 1:
+                # 跳过和等待补分享均已单独回复，不能再报一次失败。
                 try:
                     await status_msg.delete()
                 except Exception:
@@ -918,7 +920,7 @@ class TGService:
                 if share_accounts:
                     admin_msg += "👤 分享账号：" + "、".join(dict.fromkeys(share_accounts.values())) + "\n"
                 if pending_count:
-                    admin_msg += f"⏳ 审核中: {pending_count}\n"
+                    admin_msg += f"⏳ 排队等待处理: {pending_count}\n"
                 if failed_count:
                     admin_msg += f"❌ 失败: {failed_count}\n"
                     if failed_details:
@@ -970,6 +972,8 @@ class TGService:
             max_attempts = max(2, int(timeout_seconds / 1800))
         elif reason == "restricted":
             max_attempts = max(2, int(timeout_seconds / 3600))
+        elif reason == "upstream_busy":
+            max_attempts = max(1, int(timeout_seconds / 300))
         else:
             max_attempts = 36  # 默认兜底
 
@@ -999,6 +1003,8 @@ class TGService:
                     current_interval = 120
                 else:
                     current_interval = 300
+            elif reason == "upstream_busy":
+                current_interval = 300
             else:
                 current_interval = interval
 
@@ -1189,7 +1195,7 @@ class TGService:
                     if not silent:
                         await message.reply(
                             f"⏳ 链接审核已通过，文件已转存成功。\n"
-                            f"分享暂受限或接口风控，系统将每 5 分钟自动补推分享链接（最多约 2.5 小时）。\n"
+                            f"分享服务繁忙或受限，系统将每 5 分钟自动补推分享链接（最多约 2.5 小时）。\n"
                             f"原链接: {share_url}\n"
                             f"📋 当前排队: {svc.margin_queue_size} 个任务"
                         )
@@ -1218,7 +1224,10 @@ class TGService:
                 error=f"审核轮询超时（{settings.TG_POLL_TIMEOUT_HOURS}小时）",
             )
             return
-        await message.reply(f"⏰ 链接审核轮询超时 (已持续 {settings.TG_POLL_TIMEOUT_HOURS} 小时)，请稍后手动检查: {share_url}")
+        if reason == "upstream_busy":
+            await message.reply(f"⏰ 115 服务繁忙，自动重试已超时，请稍后重新提交：{share_url}")
+        else:
+            await message.reply(f"⏰ 链接审核轮询超时 (已持续 {settings.TG_POLL_TIMEOUT_HOURS} 小时)，请稍后手动检查: {share_url}")
         await self._delete_pending_task(pending_info.get("db_id"))
 
     def _slice_message(self, text: str, entities: list, start_u16: int, end_u16: int) -> tuple[str, list]:
@@ -1912,7 +1921,7 @@ class TGService:
         from app.models.schema import PendingLink
         from sqlalchemy import select, delete
         async with async_session() as session:
-            result = await session.execute(select(PendingLink).where(PendingLink.status.in_(["auditing", "snapshotting", "restricted", "no_space"])))
+            result = await session.execute(select(PendingLink).where(PendingLink.status.in_(["auditing", "snapshotting", "restricted", "no_space", "upstream_busy"])))
             tasks = result.scalars().all()
             if tasks:
                 # 按 share_url 去重：保留每个 URL 的最新一条（id 最大），删除其余重复行

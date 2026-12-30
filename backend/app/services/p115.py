@@ -27,6 +27,35 @@ API_MAX_RETRIES = 3
 API_RETRY_DELAY = 5
 
 
+class UpstreamBusyError(RuntimeError):
+    """115 明确拒绝了请求，区别于结果未知的网络超时。"""
+
+    def __init__(self):
+        super().__init__("115 服务暂时繁忙，请稍后重试")
+
+
+def _is_upstream_oom(value) -> bool:
+    if isinstance(value, UpstreamBusyError):
+        return True
+    if isinstance(value, dict):
+        # 仅检查错误字段，不匹配正常响应中的文件名、标题等内容。
+        return not value.get("state") and any(
+            _is_upstream_oom(value.get(key)) for key in ("error", "msg", "error_msg", "message")
+        )
+    if isinstance(value, Exception):
+        if len(value.args) >= 2 and isinstance(value.args[1], dict):
+            return _is_upstream_oom(value.args[1])
+        value = str(value)
+    return isinstance(value, str) and bool(re.search(
+        r"command not allowed when used memory\s*>\s*['\"]?maxmemory\b", value, re.I
+    ))
+
+
+def _check_upstream_busy(response) -> None:
+    if _is_upstream_oom(response):
+        raise UpstreamBusyError()
+
+
 def parse_size_to_bytes(val) -> int:
     """将 115 API 返回的 size（字节数或 '91.92GB' 等可读串）转为整数字节。"""
     if isinstance(val, dict):
@@ -639,6 +668,7 @@ class P115Service:
             attempted += 1
             try:
                 resp = await asyncio.wait_for(endpoint_func(), timeout=timeout)
+                _check_upstream_busy(resp)
                 # margin 限速响应当作可返回结果，由调用方处理
                 if not self._is_margin_response(resp):
                     check_response(resp)
@@ -805,6 +835,7 @@ class P115Service:
         timeout: int = API_TIMEOUT,
         max_retries: int = API_MAX_RETRIES,
         retry_delay: int = API_RETRY_DELAY,
+        retry_timeouts: bool = True,
         label: str = "API",
         **kwargs,
     ):
@@ -816,27 +847,35 @@ class P115Service:
             timeout: 单次请求超时秒数
             max_retries: 最大重试次数
             retry_delay: 重试间隔秒数
+            retry_timeouts: 对执行结果未知的写操作可关闭超时重试，仍重试明确拒绝的请求
             label: 日志标识
             **kwargs: 传给 coro_func 的关键字参数
         """
         last_error = None
         for attempt in range(1, max_retries + 1):
+            delay = retry_delay
             try:
                 result = await asyncio.wait_for(
                     coro_func(*args, **kwargs),
                     timeout=timeout,
                 )
+                _check_upstream_busy(result)
                 return result
             except asyncio.TimeoutError:
                 last_error = TimeoutError(f"{label} 请求超时 ({timeout}s), 尝试 {attempt}/{max_retries}")
                 logger.warning(f"⏱️ {label} 请求超时 (尝试 {attempt}/{max_retries})")
+                if not retry_timeouts:
+                    raise last_error
             except Exception as e:
-                # 非超时异常直接抛出，不重试
-                raise
-            
+                if not _is_upstream_oom(e):
+                    raise
+                last_error = UpstreamBusyError()
+                delay = min(30, retry_delay * 2 ** (attempt - 1))
+                logger.warning(f"⏳ {label} 上游达到内存上限 (尝试 {attempt}/{max_retries})")
+
             if attempt < max_retries:
-                logger.info(f"🔄 {label} 将在 {retry_delay}s 后重试...")
-                await asyncio.sleep(retry_delay)
+                logger.info(f"🔄 {label} 将在 {delay}s 后重试...")
+                await asyncio.sleep(delay)
         
         raise last_error
 
@@ -958,7 +997,7 @@ class P115Service:
             # 所有检查通过，退出循环
             break
 
-    async def verify_connection(self) -> bool:
+    async def verify_connection(self, *, raise_on_busy: bool = False) -> bool:
         """Verify the 115 cookie connection"""
         if not self.client:
             self.is_connected = False
@@ -976,6 +1015,11 @@ class P115Service:
                 self._last_verify_failed = False
                 logger.info("✅ 115 网盘登录验证成功")
                 return True
+        except UpstreamBusyError:
+            # 服务繁忙无法判断登录是否失效，保留上一次验证结果。
+            if raise_on_busy:
+                raise
+            return self.is_connected
         except Exception as e:
             logger.error(f"❌ 115 网盘登录验证失败: {e}")
             self.is_connected = False
@@ -1027,6 +1071,7 @@ class P115Service:
                     timeout=30
                 )
                 logger.info(f"📋 fs_makedirs_app 响应: {resp}")
+                _check_upstream_busy(resp)
                 check_response(resp)
                 
                 # The response structure has 'cid' at the top level (not in 'data')
@@ -1074,6 +1119,8 @@ class P115Service:
                 await asyncio.sleep(3)
         
         # All retries exhausted — raise to prevent saving to root
+        if _is_upstream_oom(last_error):
+            raise UpstreamBusyError() from last_error
         raise RuntimeError(f"无法确保保存目录 {path} 存在 (已重试3次): {last_error}")
 
     async def _handle_already_received(self, to_cid: int, names: list[str], share_url: str, metadata: dict, have_vio_file: int, receive_payload: dict):
@@ -1180,7 +1227,7 @@ class P115Service:
             is_batch=is_batch
         )
 
-    async def save_and_share(self, share_url: str, metadata: dict = None, target_dir: Optional[str] = None, skip_large_package: bool = False, db_id: Optional[int] = None, is_batch: bool = False, sensitive_replace_enabled: Optional[bool] = None, sensitive_replace_pinyin: Optional[Union[bool, str, int]] = None, sensitive_replace_tmdb: Optional[bool] = None):
+    async def save_and_share(self, share_url: str, metadata: dict = None, target_dir: Optional[str] = None, skip_large_package: bool = False, db_id: Optional[int] = None, is_batch: bool = False, sensitive_replace_enabled: Optional[bool] = None, sensitive_replace_pinyin: Optional[Union[bool, str, int]] = None, sensitive_replace_tmdb: Optional[bool] = None, batch_item_id: Optional[int] = None):
         """通过队列进行转存并分享"""
         async def _internal_flow():
             save_res = await self._save_share_link_internal(share_url, metadata, target_dir, skip_large_package, db_id=db_id, create_task_subdir=True)
@@ -1209,6 +1256,7 @@ class P115Service:
                         share_res.get("save_result"),
                         metadata,
                         limit_reason=limit_reason,
+                        batch_item_id=batch_item_id,
                     )
                     return {
                         "status": "margin_limited",
@@ -1238,13 +1286,14 @@ class P115Service:
 
     # ── margin 限速排队重试机制 ────────────────────────────────
 
-    def _enqueue_margin_retry(self, save_result: dict, metadata: dict = None, limit_reason: str = "margin"):
-        """将 margin/405 限速任务加入排队队列，并启动后台轮询器（每 5 分钟，最多 30 次）"""
+    def _enqueue_margin_retry(self, save_result: dict, metadata: dict = None, limit_reason: str = "margin", batch_item_id: Optional[int] = None):
+        """只补做分享，不重复转存（每 5 分钟，最多 30 次）。"""
         share_url = (save_result or {}).get("share_url", "")
         self._margin_retry_queue.append({
             "save_result": save_result,
             "metadata": metadata or {},
             "share_url": share_url,
+            "batch_item_id": batch_item_id,
             "enqueue_time": time.time(),
             "attempt": 0,
             "max_attempts": 30,
@@ -1398,13 +1447,17 @@ class P115Service:
         # metadata.share_url 多为用户原文链接（可能是 RT）；item.share_url 可能已是解密明文
         original_url = metadata.get("share_url") or share_url
         try:
-            await self.save_history_link(share_url or original_url, share_link)
+            await self.save_history_link(original_url, share_link)
         except Exception as e:
             logger.warning(f"保存历史记录失败: {e}")
 
         try:
             from app.services.tg_bot import tg_service
             from app.services.mh_decrypt import resolve_display_share_url
+            if item.get("batch_item_id") is not None:
+                from app.services.excel_batch import excel_batch_service
+                await excel_batch_service.finish_queued_share(item["batch_item_id"], self, share_link=share_link)
+                return
             if tg_service:
                 metadata = {**metadata, "share_account_name": share_account_name(self)}
                 display_url = resolve_display_share_url(original_url) or resolve_display_share_url(share_url) or share_url
@@ -1435,6 +1488,9 @@ class P115Service:
         else:
             error_msg = str(result) if result else "未知错误"
         try:
+            if item.get("batch_item_id") is not None:
+                from app.services.excel_batch import excel_batch_service
+                await excel_batch_service.finish_queued_share(item["batch_item_id"], self, error=error_msg)
             from app.services.tg_bot import tg_service
             if tg_service:
                 await tg_service.send_admin_msg(
@@ -1464,19 +1520,17 @@ class P115Service:
             logger.warning("P115Client not initialized, cannot save link")
             return None
 
-        # 预检登录态，避免在后续流程中以泛化异常形式暴露“请重新登录”
-        if not self.is_connected:
-            ok = await self.verify_connection()
-            if not ok:
+        try:
+            # 预检阶段的上游繁忙与登录失效要分开处理。
+            if not self.is_connected and not await self.verify_connection(raise_on_busy=True):
                 logger.warning("⚠️ 登录态预检失败，需重新登录后再处理分享链接")
                 return {
                     "status": "error",
                     "error_type": "auth_required",
                     "message": "账号登录已失效，请重新登录"
                 }
-        
-        logger.info(f"📥 开始处理分享链接: {share_url}")
-        try:
+
+            logger.info(f"📥 开始处理分享链接: {share_url}")
             # 0. RT 加密链接先经 MediaHelper 解密为明文
             # 解密成功后统一用明文做后续日志/回传展示；历史匹配仍由调用方用原始 URL
             from app.services.mh_decrypt import is_rt_encrypted_url, decrypt_rt_share_url, MHDecryptError
@@ -1671,6 +1725,8 @@ class P115Service:
                         logger.info(f"🎉 网络已恢复，继续处理任务 (等待了 {time.time() - network_start:.0f}s)")
                     break
                 except Exception as dir_err:
+                    if _is_upstream_oom(dir_err):
+                        raise
                     network_attempt += 1
                     elapsed = time.time() - network_start
                     remaining = max_network_wait - elapsed
@@ -1758,7 +1814,12 @@ class P115Service:
                             "message": "检测为大包，跳过处理"
                         }
                     logger.warning(f"⚠️ 触发 115 非会员 500 文件保存限制，尝试递归分批保存: {share_url}")
-                    recursive_links = await self._save_share_recursive(working_url, task_cid)
+                    try:
+                        recursive_links = await self._save_share_recursive(working_url, task_cid)
+                    except UpstreamBusyError:
+                        # 可能已有部分分卷成功，不能从头重放整个大包。
+                        return {"status": "error", "error_type": "upstream_busy",
+                                "message": "115 服务繁忙，分批转存未完成，请检查已保存的文件"}
                     logger.info(f"✅ 递归分批保存指令已处理完毕: {share_url}")
                     self._record_save_activity()
                 # Check if it's a "file already received" error (errno 4200045)
@@ -1782,6 +1843,12 @@ class P115Service:
                 "original_folder_count": int(share_info.get("folder_count", 0))
             }
         except Exception as e:
+            if _is_upstream_oom(e):
+                logger.warning("⏳ 115 服务暂时繁忙，转存任务将延后重试")
+                return {
+                    "status": "pending", "reason": "upstream_busy",
+                    "share_url": share_url, "metadata": metadata or {}, "db_id": db_id,
+                }
             logger.error(f"❌ 处理分享链接异常: {e}")
             # 彻底避免 loguru 格式化异常时可能触发的 KeyError
             error_info = {}
@@ -2022,6 +2089,8 @@ class P115Service:
                         found = await self._find_files_in_dir(current_target_pid, [name])
                         if found:
                             cid_map[share_cid] = int(found[0]["fid"])
+                    elif _is_upstream_oom(e):
+                        raise UpstreamBusyError() from e
                     else:
                         logger.error(f"❌ 递归保存过程中创建子目录 {name} 失败: {e}")
             
@@ -2089,6 +2158,8 @@ class P115Service:
                     self._record_save_activity()
                     
                     await asyncio.sleep(random.randint(2, 3))
+                except UpstreamBusyError:
+                    raise
                 except Exception as e:
                     # 尝试提取 errno
                     errno_val = getattr(e, "errno", None)
@@ -2216,7 +2287,7 @@ class P115Service:
                     logger.info(f"📤 直接创建分享 (分卷 {batch_idx}, 尝试 {retry_attempt}/{max_share_retries})...")
                     send_resp = await self._api_call_with_timeout(
                         self.client.share_send_app, ",".join(batch_fids), async_=True,
-                        timeout=API_TIMEOUT, max_retries=1, label=f"share_send_direct_{batch_idx}",
+                        timeout=API_TIMEOUT, retry_timeouts=False, label=f"share_send_direct_{batch_idx}",
                         **self._get_ios_ua_kwargs()
                     )
                     
@@ -2707,7 +2778,7 @@ class P115Service:
                         logger.info(f"📤 正在创建分享链接 (分卷 {batch_idx}, 尝试 {retry_attempt}/{max_share_retries})...")
                         send_resp = await self._api_call_with_timeout(
                             self.client.share_send_app, ",".join(batch_fids), async_=True,
-                            timeout=API_TIMEOUT, max_retries=1, label=f"share_send_batch_{batch_idx}",
+                            timeout=API_TIMEOUT, retry_timeouts=False, label=f"share_send_batch_{batch_idx}",
                             **self._get_ios_ua_kwargs()
                         )
                         
@@ -2748,6 +2819,14 @@ class P115Service:
                         
                     except Exception as share_error:
                         error_msg = str(share_error)
+                        if _is_upstream_oom(share_error):
+                            if share_links:
+                                return {"status": "error", "error_type": "upstream_busy",
+                                        "message": f"115 分享服务繁忙，分卷 {batch_idx} 未生成，请检查已创建的分卷"}
+                            return self._margin_limited_payload(
+                                save_result, "115 分享服务繁忙，已转存，稍后自动补分享",
+                                limit_reason="upstream_busy",
+                            )
                         if self._is_405_error(share_error):
                             logger.warning(f"🚫 创建分享分卷 {batch_idx} 触发 405 风控，转入分享排队: {share_error}")
                             return self._margin_limited_payload(

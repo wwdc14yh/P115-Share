@@ -648,7 +648,7 @@ class ExcelBatchService:
                                             update(ExcelTaskItem).where(
                                                 ExcelTaskItem.task_id == task.id,
                                                 ExcelTaskItem.status == "待审核"
-                                            ).values(status="跳过", error_msg=f"审核中超时，已达最大重试次数({AUDIT_MAX_RETRIES}轮)")
+                                            ).values(status="跳过", error_msg=f"等待处理超时，已达最大重试次数({AUDIT_MAX_RETRIES}轮)")
                                         )
                                         await session.commit()
                                         await self._finish_task_and_flush_sub_batch(task.id)
@@ -660,7 +660,7 @@ class ExcelBatchService:
                                             update(ExcelTaskItem).where(
                                                 ExcelTaskItem.task_id == task.id,
                                                 ExcelTaskItem.status == "待审核"
-                                            ).values(status="待处理", error_msg=f"审核中，第 {retry_round} 轮重试")
+                                            ).values(status="待处理", error_msg=f"等待第 {retry_round} 轮重试")
                                         )
                                         await session.execute(
                                             update(ExcelTask).where(ExcelTask.id == task.id).values(
@@ -951,7 +951,10 @@ class ExcelBatchService:
                                 asyncio.create_task(acct_mgr.update_last_used(svc.account.id))
                         elif save_res.get("status") == "pending":
                             reason = save_res.get("reason")
-                            if reason == "snapshotting":
+                            if reason == "upstream_busy":
+                                item.status = "待审核"
+                                item.error_msg = "115 服务暂时繁忙，等待本批次完成后自动重试"
+                            elif reason == "snapshotting":
                                 item.status = "待审核"
                                 item.error_msg = "快照生成中，等待本批次完成后自动重试"
                             elif reason == "restricted":
@@ -1006,6 +1009,7 @@ class ExcelBatchService:
                     metadata=metadata,
                     skip_large_package=True,
                     is_batch=True,
+                    batch_item_id=item.id,
                     sensitive_replace_enabled=sensitive_replace_enabled,
                     sensitive_replace_pinyin=sensitive_replace_pinyin,
                     sensitive_replace_tmdb=sensitive_replace_tmdb
@@ -1041,9 +1045,16 @@ class ExcelBatchService:
                         else:
                             item.status = "失败"
                             item.error_msg = "转存成功但生成分享链接返回为空"
+                    elif save_res.get("status") == "margin_limited":
+                        # 已有保存目录，交给该账号的补分享队列；整行重试会再次转存。
+                        item.status = "待分享"
+                        item.error_msg = "已转存，等待 115 服务恢复后补分享"
                     elif save_res.get("status") == "pending":
                         reason = save_res.get("reason")
-                        if reason == "snapshotting":
+                        if reason == "upstream_busy":
+                            item.status = "待审核"
+                            item.error_msg = "115 服务暂时繁忙，等待本批次完成后自动重试"
+                        elif reason == "snapshotting":
                             item.status = "待审核"
                             item.error_msg = "快照生成中，等待本批次完成后自动重试"
                         elif reason == "restricted":
@@ -1072,6 +1083,30 @@ class ExcelBatchService:
             await session.commit()
             await self._update_task_counts(task_id)
             return True
+
+    async def finish_queued_share(self, item_id: int, svc, *, share_link=None, error=None):
+        """回写原任务行，只向该批次配置的频道补发。"""
+        async with async_session() as session:
+            item = await session.get(ExcelTaskItem, item_id)
+            if not item or item.status != "待分享":
+                return
+            task = await session.get(ExcelTask, item.task_id)
+            if not task or task.status in ("cancelling", "cancelled"):
+                return
+            item.status = "成功" if share_link else "失败"
+            item.new_share_url = share_link
+            item.error_msg = None if share_link else error or "补分享失败"
+            await session.commit()
+
+        await self._update_task_counts(item.task_id)
+        if share_link and tg_service:
+            metadata = dict(item.item_metadata or {})
+            metadata.setdefault("full_text", f"资源名称：{item.title or '未知'}\n分享链接：{{{{share_link}}}}")
+            metadata["share_account_name"] = share_account_name(svc)
+            await tg_service.broadcast_to_channels(
+                {item.original_url: share_link, "{{share_link}}": share_link}, metadata,
+                channel_ids=task.target_channels,
+            )
 
     async def _update_task_counts(self, task_id: int):
         async with async_session() as session:
@@ -1434,7 +1469,20 @@ class ExcelBatchService:
             await session.execute(
                 update(ExcelTaskItem).where(ExcelTaskItem.status == "处理中").values(status="待处理")
             )
+            # 已转存的补分享队列在内存中，重启后不能从头转存或让条目永久等待。
+            interrupted = await session.scalars(
+                select(ExcelTaskItem.task_id).where(ExcelTaskItem.status == "待分享").distinct()
+            )
+            task_ids = interrupted.all()
+            if task_ids:
+                await session.execute(
+                    update(ExcelTaskItem).where(ExcelTaskItem.status == "待分享").values(
+                        status="失败", error_msg="服务重启中断补分享，请检查已转存的文件"
+                    )
+                )
             await session.commit()
+        for task_id in task_ids:
+            await self._update_task_counts(task_id)
         logger.info("Excel 故障恢复完成")
 
     async def delete_task(self, task_id: int):
