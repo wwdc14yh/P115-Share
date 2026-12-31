@@ -13,7 +13,6 @@ from app.api.scheduled_share import router as scheduled_share_router
 from app.api.scheduled_transfer import router as scheduled_transfer_router
 from app.api.sensitive import router as sensitive_router
 from app.api.share import router as share_router
-from app.api.share_link_handler import router as sharelink_router
 from app.core.config import settings
 from app.version import VERSION
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -168,7 +167,6 @@ app.include_router(accounts_router, prefix="/api")
 app.include_router(sensitive_router, prefix="/api")
 app.include_router(scheduled_share_router, prefix="/api")
 app.include_router(scheduled_transfer_router, prefix="/api")  # Note: scheduled_transfer_router is mounted under /api/scheduled-transfer
-app.include_router(sharelink_router, prefix="/api/sharelinkhandler")  # Note: sharelink_router is mounted under /api/sharelinkhandler
 
 # Mount static files separately (highest priority for /static)
 app.mount("/static", StaticFiles(directory="static"), name="static")

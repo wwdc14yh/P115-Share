@@ -11,6 +11,7 @@ from aiohttp_socks import (
     SocksError,
 )
 from html.parser import HTMLParser
+from contextlib import asynccontextmanager
 from app.core.config import settings
 from app.services.account_manager import get_scheduled_service, share_account_name
 from app.services.mh_decrypt import resolve_display_share_url
@@ -45,6 +46,8 @@ def _get_svc(command_mode="share"):
 class TGService:
     # 60s 内同一链接去重窗口（秒）
     _DEDUP_WINDOW = 60
+    _RECOVERY_INTERVAL = 600
+    _RECOVERY_DEADLINE_KEY = "tg_restricted_next_run"
 
     def __init__(self):
         self.bot = None
@@ -55,10 +58,105 @@ class TGService:
         self._current_polling_id = 0
         self._verify_tasks = []
         self._commands_registered = False
+        self._recovery_lock = asyncio.Lock()
+        self._pending_queue_lock = asyncio.Lock()
+        self._pending_polls: dict[int, asyncio.Task] = {}
+        self._pending_links: dict[str, dict] = {}
         # url -> 开始处理时的时间戳，用于60s内去重
         self._processing_urls: dict[str, float] = {}
         if settings.TG_BOT_TOKEN:
             self.init_bot(settings.TG_BOT_TOKEN)
+
+    def _start_pending_poll(self, pending_info, message=None):
+        """同一数据库记录只保留一个后台轮询任务。"""
+        pending_info = {"status": "pending", **pending_info}
+        db_id = pending_info.get("db_id")
+        current = self._pending_polls.get(db_id)
+        if current is not None and not current.done():
+            return
+        coroutine = (self.poll_pending_link(message, pending_info) if message is not None
+                     else self._recovered_poll(pending_info))
+        task = asyncio.create_task(coroutine)
+        if db_id is not None:
+            self._pending_polls[db_id] = task
+        self._pending_links[pending_info["share_url"]] = pending_info
+
+        def completed(finished):
+            if self._pending_polls.get(db_id) is finished:
+                self._pending_polls.pop(db_id, None)
+            if self._pending_links.get(pending_info["share_url"]) is pending_info:
+                self._pending_links.pop(pending_info["share_url"], None)
+            if not finished.cancelled() and finished.exception() is not None:
+                logger.error(f"排队链接处理失败，保留数据库记录以便恢复: {finished.exception()}")
+
+        task.add_done_callback(completed)
+
+    async def _update_pending_state(self, pending_info, reason):
+        """持久化状态变化，曾因封控排队的链接始终沿用恢复限速。"""
+        from app.core.database import async_session
+        from app.models.schema import PendingLink
+
+        metadata = dict(pending_info.get("metadata") or {})
+        if reason == "restricted":
+            metadata["restricted_backlog"] = True
+        pending_info.update(reason=reason, metadata=metadata)
+        registered = self._pending_links.get(pending_info["share_url"])
+        if registered and registered.get("db_id") == pending_info.get("db_id"):
+            registered.update(reason=reason, metadata=metadata)
+        if pending_info.get("db_id"):
+            async with async_session() as session:
+                task = await session.get(PendingLink, pending_info["db_id"])
+                if task:
+                    task.status = reason
+                    task.metadata_json = metadata
+                    await session.commit()
+
+    async def _set_recovery_deadline(self):
+        from app.core.database import async_session
+        from app.models.schema import SystemSettings
+
+        async with async_session() as session:
+            await session.merge(SystemSettings(
+                key=self._RECOVERY_DEADLINE_KEY,
+                value=str(time.time() + self._RECOVERY_INTERVAL),
+            ))
+            await session.commit()
+
+    @asynccontextmanager
+    async def _pending_service(self, command_mode, recovery_backlog, fixed_svc=None):
+        if not recovery_backlog:
+            yield (fixed_svc, None) if fixed_svc is not None else _get_svc(command_mode)
+            return
+
+        from app.core.database import async_session
+        from app.models.schema import SystemSettings
+
+        while True:
+            # 等待账号时不占用全局锁，让其他可执行的积压任务继续前进。
+            svc, acct_mgr = (fixed_svc, None) if fixed_svc is not None else _get_svc(command_mode)
+            if svc is None or svc.is_restricted:
+                await asyncio.sleep(5)
+                continue
+            # 锁覆盖限速等待、账号重选和实际处理，防止恢复时同时提交。
+            async with self._recovery_lock:
+                async with async_session() as session:
+                    state = await session.get(SystemSettings, self._RECOVERY_DEADLINE_KEY)
+                    next_run = float(state.value) if state else 0
+                while next_run > time.time():
+                    await asyncio.sleep(next_run - time.time())
+                # 等待期间账号状态可能变化；补分享仍需沿用文件所属账号。
+                svc, acct_mgr = (fixed_svc, None) if fixed_svc is not None else _get_svc(command_mode)
+                if svc is None or svc.is_restricted:
+                    continue
+
+                # 开始前预留时间，进程重启或处理中断也不能绕过冷却期。
+                await self._set_recovery_deadline()
+                try:
+                    yield svc, acct_mgr
+                finally:
+                    # 从完成时计算，耗时较长的分享也不会与下一条挤在一起。
+                    await self._set_recovery_deadline()
+                return
 
     async def _save_with_account_failover(self, svc, acct_mgr, save_operation):
         """受限或月度额度不足时切换账号，同一条链接每个账号最多尝试一次。"""
@@ -117,7 +215,7 @@ class TGService:
         from app.models.schema import PendingLink
         from sqlalchemy import select
 
-        async with async_session() as session:
+        async with self._pending_queue_lock, async_session() as session:
             existing = await session.scalar(select(PendingLink).where(
                 PendingLink.share_url == share_url, PendingLink.status.in_(("restricted", "upstream_busy"))
             ))
@@ -127,8 +225,7 @@ class TGService:
                 await session.commit()
             pending = {"status": "pending", "reason": task.status, "share_url": share_url,
                        "metadata": task.metadata_json, "db_id": task.id}
-        if not existing:
-            asyncio.create_task(self.poll_pending_link(message, pending))
+        self._start_pending_poll(pending, message)
         return pending
 
     def init_bot(self, token: str):
@@ -569,6 +666,10 @@ class TGService:
                     "command_mode": command_mode
                 }
 
+                queued = self._pending_links.get(share_url)
+                if queued is not None:
+                    return queued, None
+
                 svc, acct_mgr = _get_svc(command_mode)
                 if svc is None:
                     if not acct_mgr or acct_mgr.is_pool_restricted:
@@ -647,7 +748,7 @@ class TGService:
                         elif save_res.get("status") == "pending":
                             if save_res.get("reason") in ("restricted", "upstream_busy"):
                                 return await self._queue_retry_link(message, share_url, metadata, save_res["reason"]), None
-                            asyncio.create_task(self.poll_pending_link(message, save_res))
+                            self._start_pending_poll(save_res, message)
                             return save_res, None
                         elif save_res.get("status") == "error":
                             error_type = save_res.get("error_type")
@@ -694,7 +795,7 @@ class TGService:
                     elif save_res.get("status") == "pending":
                         if save_res.get("reason") in ("restricted", "upstream_busy"):
                             return await self._queue_retry_link(message, share_url, metadata, save_res["reason"]), None
-                        asyncio.create_task(self.poll_pending_link(message, save_res))
+                        self._start_pending_poll(save_res, message)
                         return save_res, None
                     elif save_res.get("status") == "margin_limited":
                         display_url = resolve_display_share_url(share_url, save_res)
@@ -860,7 +961,7 @@ class TGService:
                 # For single pending link, use a more friendly message based on reason
                 reason = last_res.get("reason", "auditing")
                 if reason == "restricted":
-                    await status_msg.edit_text("⏳ 115 账号当前处于接收限制中，系统将在解封后自动处理")
+                    await status_msg.edit_text("⏳ 暂无可用的 115 账号，链接已排队；账号恢复后将按每 10 分钟一条依次处理。")
                 elif reason == "upstream_busy":
                     await status_msg.edit_text("⏳ 115 服务暂时繁忙，链接已排队，5 分钟后自动重试。")
                 elif reason == "snapshotting":
@@ -946,276 +1047,61 @@ class TGService:
 
 
     async def poll_pending_link(self, message: types.Message, pending_info: dict, silent: bool = False):
-        """Poll the status of a pending link and process it when ready"""
+        """等待链接可用；账号封控积压队列统一按十分钟间隔恢复。"""
+        pending_info = {**pending_info, "metadata": dict(pending_info.get("metadata") or {})}
         share_url = pending_info["share_url"]
-        metadata = pending_info.get("metadata", {})
         reason = pending_info.get("reason", "auditing")
-        command_mode = metadata.get("command_mode", "share")
-
-        # 正在生成快照或受限的链接轮询频率较低
-        if reason == "snapshotting":
-            interval = 1800
-        elif reason == "restricted":
-            interval = 3600
+        command_mode = pending_info["metadata"].get("command_mode", "share")
+        scheduled_review = pending_info["metadata"].get("scheduled_share_review")
+        if reason == "restricted" and not scheduled_review:
+            pending_info["metadata"]["restricted_backlog"] = True
             if not silent:
-                await message.reply(f"⚠️ 暂无可用的 115 账号，该链接已排队，有账号恢复后将自动处理。\n链接: {share_url}")
-        else:
-            interval = 300
+                try:
+                    await message.reply(
+                        f"⚠️ 暂无可用的 115 账号，该链接已排队；账号恢复后将按每 10 分钟一条依次处理。\n链接: {share_url}"
+                    )
+                except TelegramAPIError as exc:
+                    logger.warning(f"排队通知发送失败，继续保留处理任务: {exc}")
 
-        # 根据配置的超时小时数动态计算 max_attempts
-        # 审核链接: 60s + 120s + N*300s = timeout_hours * 3600s
-        # N = (timeout_hours * 3600 - 180) / 300
-        timeout_seconds = settings.TG_POLL_TIMEOUT_HOURS * 3600
-        if reason == "auditing":
-            max_attempts = max(3, 2 + int((timeout_seconds - 180) / 300))
-        elif reason == "snapshotting":
-            max_attempts = max(2, int(timeout_seconds / 1800))
-        elif reason == "restricted":
-            max_attempts = max(2, int(timeout_seconds / 3600))
-        elif reason == "upstream_busy":
-            max_attempts = max(1, int(timeout_seconds / 300))
-        else:
-            max_attempts = 36  # 默认兜底
-
-        logger.info(f"⏳ 开始为链接启动轮询任务 (原因: {reason}, 间隔: {interval}s, 最大尝试: {max_attempts}次, 超时: {settings.TG_POLL_TIMEOUT_HOURS}小时): {share_url}")
-
-        scheduled_review = metadata.get("scheduled_share_review")
         scheduled_svc = None
         if scheduled_review:
             from app.services.account_manager import account_manager
-            scheduled_svc = await account_manager.get_service_by_id(
-                scheduled_review["account_id"]
-            )
+            scheduled_svc = await account_manager.get_service_by_id(scheduled_review["account_id"])
             if not scheduled_svc:
                 await self._complete_scheduled_share_review(
-                    None,
-                    pending_info,
-                    error=f"找不到网盘账号 {scheduled_review['account_id']}",
+                    None, pending_info, error=f"找不到网盘账号 {scheduled_review['account_id']}",
                 )
                 return
 
-        for attempt in range(1, max_attempts + 1):
-            # 动态计算本次循环的等待时间 (针对审核中链接增加 1min, 2min 前置尝试)
-            if reason == "auditing":
-                if attempt == 1:
-                    current_interval = 60
-                elif attempt == 2:
-                    current_interval = 120
+        timeout_seconds = max(300, settings.TG_POLL_TIMEOUT_HOURS * 3600)
+        polling_wait = 0
+        attempt = 0
+        # 封控等待和统一限速等待不消耗审核重试预算，避免积压链接还未轮到就被删除。
+        while (reason == "restricted" and not scheduled_review) or polling_wait < timeout_seconds:
+            if reason != "restricted" or scheduled_review:
+                if reason == "auditing":
+                    interval = (60, 120)[attempt] if attempt < 2 else 300
                 else:
-                    current_interval = 300
-            elif reason == "upstream_busy":
-                current_interval = 300
-            else:
-                current_interval = interval
+                    interval = 1800 if reason == "snapshotting" else 300
+                await asyncio.sleep(interval)
+                polling_wait += interval
+            attempt += 1
 
-            if reason == "restricted" and not scheduled_review:
-                # 等待期间备用账号也可能完成验证或解除限制，不能只盯住原账号。
-                for _ in range(0, current_interval, 5):
-                    svc, acct_mgr = _get_svc(command_mode)
-                    if svc is not None:
-                        break
-                    await asyncio.sleep(5)
+            recovery_backlog = bool(pending_info["metadata"].get("restricted_backlog")) and not scheduled_review
+            async with self._pending_service(command_mode, recovery_backlog, scheduled_svc) as (svc, acct_mgr):
+                if svc is None:
+                    next_reason = "restricted"
                 else:
-                    continue
-            else:
-                await asyncio.sleep(current_interval)
-                if scheduled_review:
-                    svc, acct_mgr = scheduled_svc, None
-                else:
-                    svc, acct_mgr = _get_svc(command_mode)
-                    if svc is None:
-                        continue
-
-            logger.info(f"🔄 正在进行第 {attempt}/{max_attempts} 次审核状态检查: {share_url}")
-            status_info = await svc.get_share_status(share_url)
-
-            if status_info is None:
-                logger.warning(f"⚠️ 无法获取检查状态，将在下次重试: {share_url}")
-                continue
-
-            if status_info["is_expired"]:
-                logger.warning(f"⏰ 轮询检测到链接已过期: {share_url}")
-                if scheduled_review:
-                    await self._complete_scheduled_share_review(
-                        svc,
-                        pending_info,
-                        error="分享链接在审核期间已过期",
+                    next_reason = await self._process_pending_link(
+                        message, pending_info, svc, acct_mgr, silent=silent,
                     )
-                    return
-                await message.reply(f"⏰ 链接已失效：在审核期间该分享已过期。\n链接: {share_url}")
-                await self._delete_pending_task(pending_info.get("db_id"))
+            if next_reason is None:
                 return
+            if next_reason != reason:
+                attempt = 0
+                await self._update_pending_state(pending_info, next_reason)
+                reason = next_reason
 
-            if status_info.get("is_prohibited"):
-                logger.warning(f"🚫 轮询检测到链接包含违规内容，停止处理: {share_url}")
-                if scheduled_review:
-                    await self._complete_scheduled_share_review(
-                        svc,
-                        pending_info,
-                        error="分享链接包含违规内容",
-                    )
-                else:
-                    if not silent:
-                        await message.reply(f"🚫 链接包含违规内容，已停止处理: {share_url}")
-                    await self._delete_pending_task(pending_info.get("db_id"))
-                return
-
-            if not status_info["is_pending"]:  # Not pending anymore (Audit passed and Snapshot ready)
-                if scheduled_review:
-                    await self._complete_scheduled_share_review(svc, pending_info)
-                    return
-
-                logger.info(f"🎉 链接可以开始处理 (status: {status_info['share_state']}): {share_url}")
-
-                if (
-                    command_mode == "share"
-                    and settings.TG_SKIP_LONG_TERM_SHARES
-                    and status_info.get("is_normal")
-                    and status_info.get("is_long_term")
-                ):
-                    logger.info(f"⏭️ 审核通过的链接为长期有效，跳过转存并推送原链接: {share_url}")
-                    metadata = {**metadata, "share_account_name": "未使用（原链接直发）"}
-                    await self.broadcast_to_channels({share_url: share_url}, metadata)
-                    success_text = f"✅ 审核通过！此链接为长期分享，已跳过转存并推送原链接：\n{share_url}"
-                    is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
-                    if not silent:
-                        await message.reply(success_text)
-                    elif not is_admin_chat:
-                        try:
-                            await self.send_admin_msg(f"🔔 [后台任务] {success_text}")
-                        except Exception:
-                            logger.exception("长期分享审核完成后的管理员通知失败")
-                    await self._delete_pending_task(pending_info.get("db_id"))
-                    return
-                
-                if acct_mgr and svc.account:
-                    asyncio.create_task(acct_mgr.update_last_used(svc.account.id))
-
-                if command_mode == "save":
-                    save_res, save_svc = await self._save_with_account_failover(
-                        svc,
-                        acct_mgr,
-                        lambda candidate: candidate.save_share_link(
-                            share_url,
-                            metadata=metadata,
-                            target_dir=settings.DIRECT_SAVE_DIR,
-                            db_id=pending_info.get("db_id"),
-                        ),
-                    )
-                    if save_res and save_res.get("status") == "success":
-                        display_url = resolve_display_share_url(share_url, save_res)
-                        logger.info(f"✅ 审核通过后直接保存成功: {display_url}")
-                        acc_name = save_svc.account.name if save_svc.account else "默认账号"
-                        names = save_res.get("names", [])
-                        names_str = ", ".join(names[:3]) + ("..." if len(names) > 3 else "")
-                        success_text = f"✅ 直接保存成功！\n原链接: {display_url}\n保存账号: {acc_name}\n保存路径: {settings.DIRECT_SAVE_DIR}\n包含项目: {names_str}"
-                        if not silent:
-                            await message.reply(success_text)
-                        
-                        # Notify admin if not silent and not admin chat
-                        is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
-                        if not is_admin_chat:
-                            try:
-                                await self.send_admin_msg(f"🔔 [后台处理] {success_text}")
-                            except Exception:
-                                pass
-                        
-                        await self._delete_pending_task(pending_info.get("db_id"))
-                        return
-                    elif save_res and save_res.get("status") == "pending":
-                        new_reason = save_res.get("reason", reason)
-                        display_url = resolve_display_share_url(share_url, save_res)
-                        logger.warning(f"⚠️ 尝试直接保存时再次返回排队状态(原因: {new_reason})，维持轮询: {display_url}")
-                        reason = new_reason
-                        continue
-                    else:
-                        display_url = resolve_display_share_url(share_url, save_res if isinstance(save_res, dict) else None)
-                        logger.error(f"❌ 审核通过后直接保存仍然失败: {display_url}")
-                        error_msg = "自动直接保存失败，请手动尝试"
-                        if isinstance(save_res, dict) and save_res.get("message"):
-                            error_msg = save_res.get("message")
-                        if not silent:
-                            await message.reply(f"❌ 直接保存失败: {error_msg}")
-                        await self._delete_pending_task(pending_info.get("db_id"))
-                        return
-
-                # Share mode (original flow)
-                save_res, svc = await self._save_with_account_failover(
-                    svc,
-                    acct_mgr,
-                    lambda candidate: candidate.save_and_share(
-                        share_url,
-                        metadata=metadata,
-                        db_id=pending_info.get("db_id"),
-                    ),
-                )
-                
-                if save_res and save_res.get("status") == "success":
-                    display_url = resolve_display_share_url(share_url, save_res)
-                    logger.info(f"✅ 审核通过后转存成功: {display_url}")
-                    share_link = save_res.get("share_link")
-                    
-                    if share_link:
-                        await svc.save_history_link(share_url, share_link)
-                        metadata = {**metadata, "share_account_name": share_account_name(svc)}
-                        await self.broadcast_to_channels({share_url: share_link}, metadata)
-                        
-                        # Use the title if available or a generic success msg
-                        success_text = f"✅ 处理完成！\n👤 分享账号：{share_account_name(svc)}\n原链接: {display_url}\n新分享: {share_link}"
-                        
-                        # 管理员通知不受 silent 影响（除非 chat ID 本身就是管理员）
-                        is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
-                        
-                        if not silent:
-                            await message.reply(success_text)
-                        elif not is_admin_chat:
-                            # 如果静默模式且当前不是管理员私聊，则单独发给管理员一份
-                            try:
-                                await self.send_admin_msg(f"🔔 [后台任务] {success_text}")
-                            except Exception:
-                                pass
-                        
-                        # 原本就有的广播给管理员的逻辑（针对非管理员用户的请求）
-                        if not is_admin_chat:
-                            try:
-                                await self.bot.send_message(settings.TG_USER_ID, f"🔔 [后台处理] {success_text}")
-                            except Exception:
-                                pass
-                    await self._delete_pending_task(pending_info.get("db_id"))
-                    return 
-                elif save_res and save_res.get("status") == "pending":
-                    new_reason = save_res.get("reason", reason)
-                    display_url = resolve_display_share_url(share_url, save_res)
-                    logger.warning(f"⚠️ 尝试转存时再次返回排队状态(原因: {new_reason})，维持轮询: {display_url}")
-                    reason = new_reason
-                    continue
-                elif save_res and save_res.get("status") == "margin_limited":
-                    display_url = resolve_display_share_url(share_url, save_res)
-                    logger.info(f"⏳ 审核通过后分享排队 (限速/405): {display_url}")
-                    if not silent:
-                        await message.reply(
-                            f"⏳ 链接审核已通过，文件已转存成功。\n"
-                            f"分享服务繁忙或受限，系统将每 5 分钟自动补推分享链接（最多约 2.5 小时）。\n"
-                            f"原链接: {share_url}\n"
-                            f"📋 当前排队: {svc.margin_queue_size} 个任务"
-                        )
-                    await self._delete_pending_task(pending_info.get("db_id"))
-                    return
-                else:
-                    display_url = resolve_display_share_url(share_url, save_res if isinstance(save_res, dict) else None)
-                    logger.error(f"❌ 审核通过后转存仍然失败: {display_url}")
-                    error_msg = "自动转存失败，请手动尝试"
-                    if isinstance(save_res, dict):
-                        if save_res.get("error_type") == "violated":
-                            error_msg = save_res.get("message") or "链接包含违规内容，无法转存分享"
-                        elif save_res.get("message"):
-                            error_msg = save_res.get("message")
-                    
-                    if not silent:
-                        await message.reply(f"❌ 链接审核已通过，但{error_msg}: {share_url}")
-                    await self._delete_pending_task(pending_info.get("db_id"))
-                    return
-        
         logger.warning(f"⏰ 链接审核轮询超时 ({settings.TG_POLL_TIMEOUT_HOURS}小时): {share_url}")
         if scheduled_review:
             await self._complete_scheduled_share_review(
@@ -1229,6 +1115,195 @@ class TGService:
         else:
             await message.reply(f"⏰ 链接审核轮询超时 (已持续 {settings.TG_POLL_TIMEOUT_HOURS} 小时)，请稍后手动检查: {share_url}")
         await self._delete_pending_task(pending_info.get("db_id"))
+
+    async def _process_pending_link(self, message, pending_info, svc, acct_mgr, *, silent):
+        """处理一次状态检查，返回下次等待原因；返回 None 表示任务结束。"""
+        share_url = pending_info["share_url"]
+        metadata = pending_info.get("metadata") or {}
+        reason = pending_info.get("reason", "auditing")
+        command_mode = metadata.get("command_mode", "share")
+        scheduled_review = metadata.get("scheduled_share_review")
+        logger.info(f"🔄 检查排队链接状态 (原因: {reason}): {share_url}")
+        status_info = await svc.get_share_status(share_url)
+
+        if status_info is None:
+            logger.warning(f"⚠️ 无法获取检查状态，将在下次重试: {share_url}")
+            return reason
+
+        if status_info["is_expired"]:
+            logger.warning(f"⏰ 轮询检测到链接已过期: {share_url}")
+            if scheduled_review:
+                await self._complete_scheduled_share_review(
+                    svc,
+                    pending_info,
+                    error="分享链接在审核期间已过期",
+                )
+                return
+            await message.reply(f"⏰ 链接已失效：在审核期间该分享已过期。\n链接: {share_url}")
+            await self._delete_pending_task(pending_info.get("db_id"))
+            return
+
+        if status_info.get("is_prohibited"):
+            logger.warning(f"🚫 轮询检测到链接包含违规内容，停止处理: {share_url}")
+            if scheduled_review:
+                await self._complete_scheduled_share_review(
+                    svc,
+                    pending_info,
+                    error="分享链接包含违规内容",
+                )
+            else:
+                if not silent:
+                    await message.reply(f"🚫 链接包含违规内容，已停止处理: {share_url}")
+                await self._delete_pending_task(pending_info.get("db_id"))
+            return
+
+        if not status_info["is_pending"]:  # Not pending anymore (Audit passed and Snapshot ready)
+            if scheduled_review:
+                await self._complete_scheduled_share_review(svc, pending_info)
+                return
+
+            logger.info(f"🎉 链接可以开始处理 (status: {status_info['share_state']}): {share_url}")
+
+            if (
+                command_mode == "share"
+                and settings.TG_SKIP_LONG_TERM_SHARES
+                and status_info.get("is_normal")
+                and status_info.get("is_long_term")
+            ):
+                logger.info(f"⏭️ 审核通过的链接为长期有效，跳过转存并推送原链接: {share_url}")
+                metadata = {**metadata, "share_account_name": "未使用（原链接直发）"}
+                await self.broadcast_to_channels({share_url: share_url}, metadata)
+                success_text = f"✅ 审核通过！此链接为长期分享，已跳过转存并推送原链接：\n{share_url}"
+                is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
+                if not silent:
+                    await message.reply(success_text)
+                elif not is_admin_chat:
+                    try:
+                        await self.send_admin_msg(f"🔔 [后台任务] {success_text}")
+                    except Exception:
+                        logger.exception("长期分享审核完成后的管理员通知失败")
+                await self._delete_pending_task(pending_info.get("db_id"))
+                return
+
+            if acct_mgr and svc.account:
+                asyncio.create_task(acct_mgr.update_last_used(svc.account.id))
+
+            if command_mode == "save":
+                save_res, save_svc = await self._save_with_account_failover(
+                    svc,
+                    acct_mgr,
+                    lambda candidate: candidate.save_share_link(
+                        share_url,
+                        metadata=metadata,
+                        target_dir=settings.DIRECT_SAVE_DIR,
+                        db_id=pending_info.get("db_id"),
+                    ),
+                )
+                if save_res and save_res.get("status") == "success":
+                    display_url = resolve_display_share_url(share_url, save_res)
+                    logger.info(f"✅ 审核通过后直接保存成功: {display_url}")
+                    acc_name = save_svc.account.name if save_svc.account else "默认账号"
+                    names = save_res.get("names", [])
+                    names_str = ", ".join(names[:3]) + ("..." if len(names) > 3 else "")
+                    success_text = f"✅ 直接保存成功！\n原链接: {display_url}\n保存账号: {acc_name}\n保存路径: {settings.DIRECT_SAVE_DIR}\n包含项目: {names_str}"
+                    if not silent:
+                        await message.reply(success_text)
+
+                    # Notify admin if not silent and not admin chat
+                    is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
+                    if not is_admin_chat:
+                        try:
+                            await self.send_admin_msg(f"🔔 [后台处理] {success_text}")
+                        except Exception:
+                            pass
+
+                    await self._delete_pending_task(pending_info.get("db_id"))
+                    return
+                elif save_res and save_res.get("status") == "pending":
+                    new_reason = save_res.get("reason", reason)
+                    display_url = resolve_display_share_url(share_url, save_res)
+                    logger.warning(f"⚠️ 尝试直接保存时再次返回排队状态(原因: {new_reason})，维持轮询: {display_url}")
+                    return new_reason
+                else:
+                    display_url = resolve_display_share_url(share_url, save_res if isinstance(save_res, dict) else None)
+                    logger.error(f"❌ 审核通过后直接保存仍然失败: {display_url}")
+                    error_msg = "自动直接保存失败，请手动尝试"
+                    if isinstance(save_res, dict) and save_res.get("message"):
+                        error_msg = save_res.get("message")
+                    if not silent:
+                        await message.reply(f"❌ 直接保存失败: {error_msg}")
+                    await self._delete_pending_task(pending_info.get("db_id"))
+                    return
+
+            # Share mode (original flow)
+            save_res, svc = await self._save_with_account_failover(
+                svc,
+                acct_mgr,
+                lambda candidate: candidate.save_and_share(
+                    share_url,
+                    metadata=metadata,
+                    db_id=pending_info.get("db_id"),
+                ),
+            )
+
+            if save_res and save_res.get("status") == "success":
+                display_url = resolve_display_share_url(share_url, save_res)
+                logger.info(f"✅ 审核通过后转存成功: {display_url}")
+                share_link = save_res.get("share_link")
+
+                if share_link:
+                    await svc.save_history_link(share_url, share_link)
+                    metadata = {**metadata, "share_account_name": share_account_name(svc)}
+                    await self.broadcast_to_channels({share_url: share_link}, metadata)
+
+                    # Use the title if available or a generic success msg
+                    success_text = f"✅ 处理完成！\n👤 分享账号：{share_account_name(svc)}\n原链接: {display_url}\n新分享: {share_link}"
+
+                    is_admin_chat = settings.TG_USER_ID and str(message.chat.id) == str(settings.TG_USER_ID)
+                    if not silent:
+                        await message.reply(success_text)
+                    if not is_admin_chat:
+                        await self.send_admin_msg(f"🔔 [后台处理] {success_text}")
+                await self._delete_pending_task(pending_info.get("db_id"))
+                return
+            elif save_res and save_res.get("status") == "pending":
+                new_reason = save_res.get("reason", reason)
+                display_url = resolve_display_share_url(share_url, save_res)
+                logger.warning(f"⚠️ 尝试转存时再次返回排队状态(原因: {new_reason})，维持轮询: {display_url}")
+                return new_reason
+            elif save_res and save_res.get("status") == "margin_limited":
+                display_url = resolve_display_share_url(share_url, save_res)
+                logger.info(f"⏳ 审核通过后分享排队 (限速/405): {display_url}")
+                if not silent:
+                    retry_notice = (
+                        "分享服务繁忙或受限，已进入补分享队列，按至少每 10 分钟一条依次处理。"
+                        if metadata.get("restricted_backlog") else
+                        "分享服务繁忙或受限，系统将每 5 分钟自动补推分享链接（最多约 2.5 小时）。"
+                    )
+                    await message.reply(
+                        f"⏳ 链接审核已通过，文件已转存成功。\n"
+                        f"{retry_notice}\n"
+                        f"原链接: {share_url}\n"
+                        f"📋 当前排队: {svc.margin_queue_size} 个任务"
+                    )
+                await self._delete_pending_task(pending_info.get("db_id"))
+                return
+            else:
+                display_url = resolve_display_share_url(share_url, save_res if isinstance(save_res, dict) else None)
+                logger.error(f"❌ 审核通过后转存仍然失败: {display_url}")
+                error_msg = "自动转存失败，请手动尝试"
+                if isinstance(save_res, dict):
+                    if save_res.get("error_type") == "violated":
+                        error_msg = save_res.get("message") or "链接包含违规内容，无法转存分享"
+                    elif save_res.get("message"):
+                        error_msg = save_res.get("message")
+
+                if not silent:
+                    await message.reply(f"❌ 链接审核已通过，但{error_msg}: {share_url}")
+                await self._delete_pending_task(pending_info.get("db_id"))
+                return
+
+        return "snapshotting" if status_info.get("is_snapshotting") else "auditing"
 
     def _slice_message(self, text: str, entities: list, start_u16: int, end_u16: int) -> tuple[str, list]:
         """Slice message and entities to a specific UTF-16 range"""
@@ -1797,10 +1872,6 @@ class TGService:
                     raise_on_error=raise_on_error,
                 )
 
-    async def _post_to_single_channel(self, channel_config: dict, share_link: str, metadata: dict):
-        """Legacy helper for single link post (still used by poll_pending or concise)"""
-        await self._post_to_single_channel_batch(channel_config, {metadata.get("share_url", ""): share_link}, metadata)
-
     async def _delete_pending_task(self, db_id: int):
         if db_id:
             from app.core.database import async_session
@@ -1837,12 +1908,12 @@ class TGService:
                 await session.commit()
                 pending_id = pending.id
 
-        asyncio.create_task(self._recovered_poll({
+        self._start_pending_poll({
             "share_url": share_url,
             "metadata": metadata,
             "db_id": pending_id,
             "reason": "auditing",
-        }))
+        })
 
     async def _set_scheduled_share_status(self, review_info: dict, status: str):
         if review_info.get("sunflower_mode"):
@@ -1921,7 +1992,11 @@ class TGService:
         from app.models.schema import PendingLink
         from sqlalchemy import select, delete
         async with async_session() as session:
-            result = await session.execute(select(PendingLink).where(PendingLink.status.in_(["auditing", "snapshotting", "restricted", "no_space", "upstream_busy"])))
+            result = await session.execute(
+                select(PendingLink)
+                .where(PendingLink.status.in_(["auditing", "snapshotting", "restricted", "no_space", "upstream_busy"]))
+                .order_by(PendingLink.created_at, PendingLink.id)
+            )
             tasks = result.scalars().all()
             if tasks:
                 # 按 share_url 去重：保留每个 URL 的最新一条（id 最大），删除其余重复行
@@ -1948,7 +2023,7 @@ class TGService:
                 if restricted_tasks:
                     svc, _ = _get_svc()
                     if svc is None:
-                        summary_msg = f"目前 115 云盘账号已被限制接收分享文件，共有 {len(restricted_tasks)} 个链接已进入排队队列，将在检测到解除限制后，开始处理队列中的任务。"
+                        summary_msg = f"暂无可用的 115 账号，共有 {len(restricted_tasks)} 个链接已排队；账号恢复后将按每 10 分钟一条依次处理，重启后仍会保持处理间隔。"
                         await self.send_admin_msg(summary_msg)
                 
                 for task in deduped_tasks:
@@ -1958,7 +2033,7 @@ class TGService:
                         "db_id": task.id,
                         "reason": task.status
                     }
-                    asyncio.create_task(self._recovered_poll(pending_info))
+                    self._start_pending_poll(pending_info)
 
     async def _recovered_poll(self, pending_info: dict):
         class MockMessage:

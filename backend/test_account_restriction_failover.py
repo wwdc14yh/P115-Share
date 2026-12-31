@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core import database
 from app.core.config import settings
-from app.models.schema import ExcelTask, ExcelTaskItem, LinkHistory, PendingLink
+from app.models.schema import ExcelTask, ExcelTaskItem, LinkHistory, PendingLink, SystemSettings
 from app.services import account_manager, excel_batch, p115, tg_bot
 
 
@@ -101,10 +101,10 @@ async def test_batch_start_uses_pool_not_legacy_restriction(monkeypatch):
 
 
 @pytest.fixture
-async def sessions(monkeypatch):
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+async def sessions(monkeypatch, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
     async with engine.begin() as conn:
-        for model in (ExcelTask, ExcelTaskItem, LinkHistory, PendingLink):
+        for model in (ExcelTask, ExcelTaskItem, LinkHistory, PendingLink, SystemSettings):
             await conn.run_sync(model.__table__.create)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     for module in (database, excel_batch, p115):
@@ -146,7 +146,10 @@ async def test_all_restricted_queue_once_and_resume_on_backup(monkeypatch, sessi
         svc.save_share_link = AsyncMock(return_value={"status": "success"})
     bot = tg_bot.TGService()
     poll = bot.poll_pending_link
-    bot.poll_pending_link = AsyncMock()
+    async def wait_for_recovery(*args):
+        await asyncio.Event().wait()
+
+    bot.poll_pending_link = AsyncMock(side_effect=wait_for_recovery)
     message = save_message()
 
     await bot.handle_message(message)
@@ -162,6 +165,9 @@ async def test_all_restricted_queue_once_and_resume_on_backup(monkeypatch, sessi
     backup.get_share_status = AsyncMock(return_value={
         "is_expired": False, "is_pending": False, "share_state": 1,
     })
+    background = bot._pending_polls[pending.id]
+    background.cancel()
+    await asyncio.gather(background, return_exceptions=True)
     await asyncio.wait_for(poll(*bot.poll_pending_link.call_args.args), timeout=2)
     primary.save_share_link.assert_not_called()
     assert primary.is_restricted
@@ -169,6 +175,349 @@ async def test_all_restricted_queue_once_and_resume_on_backup(monkeypatch, sessi
     assert backup.save_share_link.await_args.kwargs["db_id"] == pending.id
     async with sessions() as session:
         assert await session.scalar(select(PendingLink)) is None
+
+
+@pytest.fixture
+def recovery_clock(monkeypatch):
+    clock = SimpleNamespace(now=10000, waits=[])
+    yield_to_loop = asyncio.sleep
+
+    async def advance(seconds):
+        clock.waits.append(seconds)
+        clock.now += seconds
+        await yield_to_loop(0)
+
+    monkeypatch.setattr(tg_bot, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now))
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    return clock
+
+
+def ready_share_service():
+    svc = make_pool(1).get_primary_service()
+    svc.get_share_status = AsyncMock(return_value={
+        "is_expired": False, "is_pending": False, "share_state": 1,
+    })
+    svc.save_history_link = AsyncMock()
+    return svc
+
+
+async def test_restricted_backlog_is_serial_and_reselects_after_wait(monkeypatch, sessions, recovery_clock):
+    bot = tg_bot.TGService()
+    bot.broadcast_to_channels = AsyncMock()
+    primary, backup = ready_share_service(), ready_share_service()
+    used = []
+
+    def select_service(mode):
+        return (primary if recovery_clock.now < 10600 else backup), None
+
+    async def share(url, **kwargs):
+        used.append((url, recovery_clock.now))
+        return {"status": "success", "share_link": url + "new"}
+
+    primary.save_and_share = AsyncMock(side_effect=share)
+    backup.save_and_share = AsyncMock(side_effect=share)
+    monkeypatch.setattr(tg_bot, "_get_svc", select_service)
+    urls = [f"https://115.com/s/sample{i}" for i in range(3)]
+    await asyncio.gather(*(
+        bot.poll_pending_link(save_message(), {"share_url": url, "reason": "restricted"})
+        for url in urls
+    ))
+    assert used == list(zip(urls, [10000, 10600, 11200]))
+    assert primary.save_and_share.await_count == 1
+    assert backup.save_and_share.await_count == 2
+    assert bot.broadcast_to_channels.await_count == 3
+
+
+async def test_recovery_survives_restart_and_does_not_delay_audits(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode="share": (svc, None))
+    starts = []
+
+    async def save(url, **kwargs):
+        starts.append((url, recovery_clock.now))
+        return {"status": "success"}
+
+    svc.save_share_link = AsyncMock(side_effect=save)
+    pending = {"reason": "restricted", "metadata": {"command_mode": "save"}}
+    await tg_bot.TGService().poll_pending_link(save_message(), {**pending, "share_url": "first"})
+    recovery_clock.now += 100
+    restarted = tg_bot.TGService()
+    await restarted.poll_pending_link(save_message(), {**pending, "share_url": "audit", "reason": "auditing"})
+    await restarted.poll_pending_link(save_message(), {**pending, "share_url": "after-restart"})
+    assert starts == [("first", 10000), ("audit", 10160), ("after-restart", 10600)]
+
+
+async def test_recovery_waits_after_long_running_share(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode: (svc, None))
+    starts = []
+
+    async def save(url, **kwargs):
+        starts.append(recovery_clock.now)
+        if url == "slow":
+            await asyncio.sleep(900)
+        return {"status": "success"}
+
+    svc.save_share_link = AsyncMock(side_effect=save)
+    bot = tg_bot.TGService()
+    for url in ("slow", "next"):
+        await bot.poll_pending_link(save_message(), {
+            "share_url": url, "reason": "restricted", "metadata": {"command_mode": "save"},
+        })
+    assert starts == [10000, 11500]
+
+
+async def test_account_wait_does_not_expire_queued_links(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    svc.save_share_link = AsyncMock(return_value={"status": "success"})
+    monkeypatch.setattr(settings, "TG_POLL_TIMEOUT_HOURS", 1)
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode: (
+        svc if recovery_clock.now >= 17205 else None, None,
+    ))
+    await tg_bot.TGService().poll_pending_link(save_message(), {
+        "share_url": "long-wait", "reason": "restricted", "metadata": {"command_mode": "save"},
+    })
+    svc.save_share_link.assert_awaited_once()
+    assert recovery_clock.now == 17205
+
+
+async def test_cancelled_wait_keeps_link_and_releases_recovery_slot(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode: (svc, None))
+    svc.save_share_link = AsyncMock(return_value={"status": "success"})
+    bot = tg_bot.TGService()
+    metadata = {"command_mode": "save"}
+    await bot.poll_pending_link(save_message(), {
+        "share_url": "first", "reason": "restricted", "metadata": metadata,
+    })
+    async with sessions() as session:
+        pending = PendingLink(share_url="cancelled", status="restricted", metadata_json=metadata)
+        session.add(pending)
+        await session.commit()
+
+    sleeping = asyncio.Event()
+    advance = asyncio.sleep
+
+    async def pause(seconds):
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    waiting = asyncio.create_task(bot.poll_pending_link(save_message(), {
+        "share_url": pending.share_url, "reason": "restricted", "metadata": metadata, "db_id": pending.id,
+    }))
+    await asyncio.wait_for(sleeping.wait(), timeout=2)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    async with sessions() as session:
+        assert await session.get(PendingLink, pending.id) is not None
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    await bot.poll_pending_link(save_message(), {
+        "share_url": "after-cancel", "reason": "restricted", "metadata": metadata,
+    })
+    assert recovery_clock.now == 10600
+    assert [call.args[0] for call in svc.save_share_link.await_args_list] == ["first", "after-cancel"]
+
+
+async def test_restriction_transition_remains_paced_after_another_restart(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode: (svc, None))
+    bot = tg_bot.TGService()
+    svc.save_share_link = AsyncMock(return_value={"status": "success"})
+    await bot.poll_pending_link(save_message(), {
+        "share_url": "first", "reason": "restricted", "metadata": {"command_mode": "save"},
+    })
+    async with sessions() as session:
+        pending = PendingLink(share_url="transition", status="upstream_busy",
+                              metadata_json={"command_mode": "save"})
+        session.add(pending)
+        await session.commit()
+    starts = []
+
+    async def save(url, **kwargs):
+        starts.append(recovery_clock.now)
+        if len(starts) == 1:
+            return {"status": "pending", "reason": "restricted"}
+        if len(starts) == 2:
+            return {"status": "pending", "reason": "upstream_busy"}
+        return {"status": "success"}
+
+    svc.save_share_link.side_effect = save
+    advance = asyncio.sleep
+
+    async def interrupt_next_retry(seconds):
+        if seconds == 300 and len(starts) == 2:
+            raise asyncio.CancelledError
+        await advance(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", interrupt_next_retry)
+    with pytest.raises(asyncio.CancelledError):
+        await bot.poll_pending_link(save_message(), {
+            "share_url": pending.share_url, "reason": pending.status,
+            "metadata": pending.metadata_json, "db_id": pending.id,
+        })
+    async with sessions() as session:
+        restored = await session.get(PendingLink, pending.id)
+        assert restored.status == "upstream_busy"
+        assert restored.metadata_json["restricted_backlog"] is True
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    await tg_bot.TGService().poll_pending_link(save_message(), {
+        "share_url": restored.share_url, "reason": restored.status,
+        "metadata": restored.metadata_json, "db_id": restored.id,
+    })
+    assert starts == [10300, 10600, 11200]
+    async with sessions() as session:
+        assert await session.get(PendingLink, pending.id) is None
+
+
+@pytest.mark.parametrize("restricted_again", [False, True])
+async def test_restricted_share_retries_use_same_gate_and_owning_account(monkeypatch, sessions, recovery_clock, restricted_again):
+    svc, other = ready_share_service(), ready_share_service()
+    other.create_share_link = AsyncMock()
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode: (other, None))
+    bot = tg_bot.TGService()
+    bot.send_admin_msg = AsyncMock()
+    monkeypatch.setattr(tg_bot, "tg_service", bot)
+    other.save_share_link = AsyncMock(return_value={"status": "success"})
+    await bot.poll_pending_link(save_message(), {
+        "share_url": "first", "reason": "restricted", "metadata": {"command_mode": "save"},
+    })
+    starts = []
+
+    async def share(saved):
+        starts.append((saved["to_cid"], recovery_clock.now))
+        if restricted_again and len(starts) == 1:
+            return {"status": "pending", "reason": "restricted"}
+        return "https://115.com/s/shared"
+
+    svc.create_share_link = AsyncMock(side_effect=share)
+    svc._margin_task_success = AsyncMock()
+    svc._ensure_margin_poller = lambda: None
+    for cid in (7, 8):
+        svc._enqueue_margin_retry({"to_cid": cid}, {"restricted_backlog": True})
+    await svc._margin_retry_poller()
+    expected = [(7, 10600), (7, 11200), (8, 11800)] if restricted_again else [(7, 10600), (8, 11200)]
+    assert starts == expected
+    assert svc._margin_task_success.await_count == 2
+    other.create_share_link.assert_not_called()
+    assert svc.margin_queue_size == 0
+
+
+async def test_startup_restores_oldest_first_without_duplicate_workers(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode="share": (svc, None))
+    bot = tg_bot.TGService()
+    starts = []
+
+    async def save(url, **kwargs):
+        starts.append((url, recovery_clock.now))
+        return {"status": "success"}
+
+    svc.save_share_link = AsyncMock(side_effect=save)
+    async with sessions() as session:
+        for url in ("oldest", "middle", "newest"):
+            session.add(PendingLink(share_url=url, status="restricted",
+                                    metadata_json={"command_mode": "save"}))
+        await session.commit()
+    ready = asyncio.Event()
+    recovered_poll = bot._recovered_poll
+
+    async def restore(pending_info):
+        await ready.wait()
+        await recovered_poll(pending_info)
+
+    monkeypatch.setattr(bot, "_recovered_poll", restore)
+    await bot.recover_pending_tasks()
+    await bot.recover_pending_tasks()
+    workers = list(bot._pending_polls.values())
+    ready.set()
+    await asyncio.gather(*workers)
+    assert starts == [("oldest", 10000), ("middle", 10600), ("newest", 11200)]
+    async with sessions() as session:
+        assert await session.scalar(select(PendingLink)) is None
+
+
+async def test_scheduled_share_review_only_broadcasts_and_skips_recovery_gate(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    svc.save_share_link = AsyncMock(return_value={"status": "success"})
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode="share": (svc, None))
+    bot = tg_bot.TGService()
+    await bot.poll_pending_link(save_message(), {
+        "share_url": "first", "reason": "restricted", "metadata": {"command_mode": "save"},
+    })
+    bot._complete_scheduled_share_review = AsyncMock()
+    manager = SimpleNamespace(get_service_by_id=AsyncMock(return_value=svc))
+    monkeypatch.setattr(account_manager, "account_manager", manager)
+    await bot.poll_pending_link(save_message(), {
+        "share_url": "scheduled", "reason": "auditing",
+        "metadata": {"restricted_backlog": True, "scheduled_share_review": {"account_id": 1}},
+    })
+    assert recovery_clock.now == 10060
+    svc.save_share_link.assert_awaited_once()
+    bot._complete_scheduled_share_review.assert_awaited_once()
+
+
+async def test_resubmitted_backlog_link_cannot_bypass_recovery_interval(monkeypatch, sessions, recovery_clock):
+    svc = ready_share_service()
+    svc.save_share_link = AsyncMock(return_value={"status": "success"})
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode: (svc, None))
+    bot = tg_bot.TGService()
+
+    async def waiting(*args):
+        await asyncio.Event().wait()
+
+    bot.poll_pending_link = AsyncMock(side_effect=waiting)
+    message = save_message()
+    pending = await bot._queue_retry_link(message, "https://115.com/s/abc", {"command_mode": "save"}, "restricted")
+    try:
+        recovery_clock.now += 120
+        await bot.handle_message(message)
+        svc.save_share_link.assert_not_called()
+        bot.poll_pending_link.assert_called_once()
+        assert "10 分钟" in message.answer.return_value.edit_text.await_args.args[0]
+    finally:
+        worker = bot._pending_polls[pending["db_id"]]
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_restricted_file_owner_does_not_block_other_accounts(monkeypatch, sessions, recovery_clock):
+    owner, available = ready_share_service(), ready_share_service()
+    owner._restriction_until = time.time() + 3600
+    monkeypatch.setattr(tg_bot, "_get_svc", lambda mode: (available, None))
+    bot = tg_bot.TGService()
+    monkeypatch.setattr(tg_bot, "tg_service", bot)
+    available.save_share_link = AsyncMock(return_value={"status": "success"})
+    owner.create_share_link = AsyncMock(return_value="shared")
+    sleeping, recovered = asyncio.Event(), asyncio.Event()
+    advance = asyncio.sleep
+
+    async def controlled_sleep(seconds):
+        if seconds == 5 and asyncio.current_task() is blocked:
+            sleeping.set()
+            await recovered.wait()
+        else:
+            await advance(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", controlled_sleep)
+    blocked = asyncio.create_task(owner._retry_queued_share({
+        "save_result": {"to_cid": 1}, "metadata": {"restricted_backlog": True},
+    }))
+    try:
+        await asyncio.wait_for(sleeping.wait(), timeout=2)
+        await asyncio.wait_for(bot.poll_pending_link(save_message(), {
+            "share_url": "other-account", "reason": "restricted", "metadata": {"command_mode": "save"},
+        }), timeout=2)
+        available.save_share_link.assert_awaited_once()
+        owner.create_share_link.assert_not_called()
+        owner._restriction_until = 0
+        recovered.set()
+        assert await asyncio.wait_for(blocked, timeout=2) == "shared"
+        assert recovery_clock.now == 10600
+    finally:
+        blocked.cancel()
+        await asyncio.gather(blocked, return_exceptions=True)
 
 
 async def test_batch_retries_until_success_without_global_pause(monkeypatch, sessions):

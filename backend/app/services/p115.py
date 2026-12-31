@@ -1322,6 +1322,14 @@ class P115Service:
         max_attempts = int(item.get("max_attempts", 30) or 30)
         return item["attempt"], max_attempts
 
+    async def _retry_queued_share(self, item: dict):
+        """封控积压任务的补分享也遵守全局恢复间隔，并使用文件所属账号。"""
+        if (item.get("metadata") or {}).get("restricted_backlog"):
+            from app.services.tg_bot import tg_service
+            async with tg_service._pending_service("share", True, self):
+                return await self.create_share_link(item["save_result"])
+        return await self.create_share_link(item["save_result"])
+
     async def _margin_retry_poller(self):
         """后台每 5 分钟用队列头部任务探测限速/405 是否解除，单任务最多 30 次。"""
         POLL_INTERVAL = 300  # 5 分钟
@@ -1339,7 +1347,7 @@ class P115Service:
             logger.info(f"🔍 分享排队探测: 尝试为 {probe_url} 创建分享链接...")
 
             try:
-                result = await self.create_share_link(probe_item["save_result"])
+                result = await self._retry_queued_share(probe_item)
             except Exception as e:
                 logger.error(f"❌ 分享排队探测异常: {e}")
                 result = None
@@ -1369,7 +1377,7 @@ class P115Service:
                     item_url = item.get("share_url", "?")
                     logger.info(f"📤 分享排队处理: {item_url}")
                     try:
-                        item_result = await self.create_share_link(item["save_result"])
+                        item_result = await self._retry_queued_share(item)
                     except Exception as e:
                         logger.error(f"❌ 分享排队处理异常: {item_url}: {e}")
                         item_result = None
@@ -1377,7 +1385,10 @@ class P115Service:
                     if isinstance(item_result, str):
                         self._margin_retry_queue.popleft()
                         await self._margin_task_success(item, item_result)
-                    elif isinstance(item_result, dict) and item_result.get("status") == "margin_limited":
+                    elif isinstance(item_result, dict) and (
+                        item_result.get("status") == "margin_limited"
+                        or item_result.get("reason") == "restricted"
+                    ):
                         attempt, max_attempts = self._bump_margin_attempt(item)
                         if attempt >= max_attempts:
                             self._margin_retry_queue.popleft()
@@ -1412,7 +1423,10 @@ class P115Service:
                         logger.warning(f"⚠️ 分享排队任务失败，已跳过: {item_url}, 结果: {item_result}")
                         await self._margin_task_failed(item, item_result)
 
-            elif isinstance(result, dict) and result.get("status") == "margin_limited":
+            elif isinstance(result, dict) and (
+                result.get("status") == "margin_limited"
+                or result.get("reason") == "restricted"
+            ):
                 attempt, max_attempts = self._bump_margin_attempt(probe_item)
                 remaining = len(self._margin_retry_queue)
                 if attempt >= max_attempts:
